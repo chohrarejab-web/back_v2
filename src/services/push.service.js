@@ -205,7 +205,7 @@ async function sendPushForNotification(notif) {
       const response = await fcm.sendEachForMulticast({
         tokens: chunk,
         notification: {
-          title: String(notif.title || 'Maw2idi').slice(0, 120),
+          title: String(notif.title || 'Maw3idi').slice(0, 120),
           body: String(notif.message || '').slice(0, 240)
         },
         data: {

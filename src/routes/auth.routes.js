@@ -177,7 +177,7 @@ router.post('/register', async (req, res) => {
       resourceId: newUser.uuid,
       ip: req.socket?.remoteAddress || '127.0.0.1',
       status: 'SUCCESS',
-      details: `New account created: ${newUser.email} (${newUser.role})`
+      details: `New account created: ${newUser.email} (${newUser.role}) | Terms: ${req.body?.termsVersion || '2026-11-v1'}`
     });
 
     const token = generateToken(newUser);
