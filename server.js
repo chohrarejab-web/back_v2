@@ -175,7 +175,7 @@ app.use('/api', apiGeneralLimiter);
 // 8. Server-Side Route Guard & Clean URL Aliases for Admin Console
 const jwt = require('jsonwebtoken');
 const { isTokenRevoked, JWT_SECRET, verifyToken } = require('./src/middleware/auth');
-const { persistDataUri, resolveUploadPath } = require('./src/utils/fileStorage');
+const { persistDataUri, persistDataUriAsync, resolveUploadPath } = require('./src/utils/fileStorage');
 
 function parseCookies(req) {
   const list = {};
@@ -315,14 +315,14 @@ app.use('/api/notifications', notificationsRoutes);
 app.use('/api/communications', expensiveApiLimiter, communicationsRoutes);
 app.use('/api/payments', paymentsRoutes);
 
-// Secure File Uploads & Serving (prevents bloating DB with Base64 payloads)
-app.post('/api/uploads', expensiveApiLimiter, verifyToken, (req, res) => {
+// Secure File Uploads & Serving (auto-converts raster images to AVIF)
+app.post('/api/uploads', expensiveApiLimiter, verifyToken, async (req, res) => {
   try {
     const { dataUri, category = 'documents' } = req.body || {};
     if (!dataUri) {
       return res.status(400).json({ success: false, message: 'Fichier requis.' });
     }
-    const url = persistDataUri(dataUri, category);
+    const url = await persistDataUriAsync(dataUri, category);
     return res.status(201).json({ success: true, url });
   } catch (err) {
     return res.status(400).json({ success: false, message: err.message });
@@ -331,6 +331,9 @@ app.post('/api/uploads', expensiveApiLimiter, verifyToken, (req, res) => {
 
 app.get('/api/uploads/:category/:filename', (req, res) => {
   const { category, filename } = req.params;
+  const setAvifHeader = (fp) => {
+    if (fp.endsWith('.avif')) res.setHeader('Content-Type', 'image/avif');
+  };
   // Private medical/practitioner/payment documents require authentication
   if (category === 'cv' || category === 'documents' || category === 'receipts') {
     return verifyToken(req, res, () => {
@@ -338,6 +341,7 @@ app.get('/api/uploads/:category/:filename', (req, res) => {
       if (!filePath || !fs.existsSync(filePath)) {
         return res.status(404).json({ success: false, message: 'Fichier introuvable.' });
       }
+      setAvifHeader(filePath);
       res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
       return res.sendFile(filePath);
@@ -347,6 +351,7 @@ app.get('/api/uploads/:category/:filename', (req, res) => {
   if (!filePath || !fs.existsSync(filePath)) {
     return res.status(404).json({ success: false, message: 'Fichier introuvable.' });
   }
+  setAvifHeader(filePath);
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Cache-Control', 'public, max-age=86400');
   return res.sendFile(filePath);

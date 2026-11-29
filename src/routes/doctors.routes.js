@@ -1283,7 +1283,7 @@ router.post('/request-reactivation', async (req, res) => {
 
 
 // PUT /api/doctors/:id - Update doctor profile details & sync linked user (Authenticated staff + ownership)
-router.put('/:id', verifyToken, requireRole('DOCTOR', 'PRATICIEN', 'SECRETAIRE', 'SECRETARY', 'ADMIN', 'SUPER_ADMIN'), (req, res) => {
+router.put('/:id', verifyToken, requireRole('DOCTOR', 'PRATICIEN', 'SECRETAIRE', 'SECRETARY', 'ADMIN', 'SUPER_ADMIN'), async (req, res) => {
   try {
     const docId = req.params.id;
     const role = (req.user?.role || '').toUpperCase();
@@ -1364,12 +1364,16 @@ router.put('/:id', verifyToken, requireRole('DOCTOR', 'PRATICIEN', 'SECRETAIRE',
     if (cnam !== undefined) updates.cnam = Boolean(cnam);
     if (telehealth !== undefined) updates.telehealth = Boolean(telehealth);
     if (avatar !== undefined) {
-      const persistedAvatar = safePersistAsset(avatar, 'avatars');
+      const { normalizeImageValue } = require('../utils/avifMigration');
+      const avifAvatar = await normalizeImageValue(avatar);
+      const persistedAvatar = safePersistAsset(avifAvatar, 'avatars');
       updates.avatar = persistedAvatar;
       updates.image = persistedAvatar;
     }
     if (image !== undefined) {
-      const persistedImg = safePersistAsset(image, 'avatars');
+      const { normalizeImageValue } = require('../utils/avifMigration');
+      const avifImg = await normalizeImageValue(image);
+      const persistedImg = safePersistAsset(avifImg, 'avatars');
       updates.image = persistedImg;
       if (!updates.avatar) updates.avatar = persistedImg;
     }

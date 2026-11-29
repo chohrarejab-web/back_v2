@@ -532,7 +532,7 @@ router.get('/me', verifyToken, (req, res) => {
 });
 
 // PUT /api/auth/profile - Update user profile information & avatar in database
-router.put('/profile', verifyToken, (req, res) => {
+router.put('/profile', verifyToken, async (req, res) => {
   try {
     const user = db.findOne('users', u => u.uuid === req.user.uuid);
     if (!user) {
@@ -548,7 +548,10 @@ router.put('/profile', verifyToken, (req, res) => {
       updates.name = name.trim();
     }
     if (phone !== undefined) updates.phone = String(phone).trim();
-    if (avatar !== undefined) updates.avatar = avatar;
+    if (avatar !== undefined) {
+      const { normalizeImageValue } = require('../utils/avifMigration');
+      updates.avatar = await normalizeImageValue(avatar);
+    }
     if (address !== undefined) updates.address = String(address).trim();
     if (city !== undefined) updates.city = String(city).trim();
     if (birthDate !== undefined) updates.birthDate = String(birthDate).trim();

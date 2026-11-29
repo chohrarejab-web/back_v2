@@ -452,6 +452,8 @@ class Database {
         try {
           await postgres.initSchema();
           await this.loadFromPostgres();
+          const { migrateDatabaseImagesToAvif } = require('../utils/avifMigration');
+          await migrateDatabaseImagesToAvif(this, postgres);
         } catch (e) {
           console.warn('[PostgreSQL] Schema/hydration note:', e.message);
         }
