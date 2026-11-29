@@ -98,7 +98,11 @@ router.post('/register-device', verifyToken, async (req, res) => {
     }
     const userId = req.user?.uuid || req.user?.id;
     const role = (req.user?.role || 'PATIENT').toUpperCase();
-    const doctorId = req.user?.doctorId || req.body?.doctorId || null;
+    const isAdmin = role === 'ADMIN' || role === 'SUPER_ADMIN';
+    // SECURITY: Never let a patient register their device under another doctor's doctorId
+    const doctorId = isAdmin
+      ? (req.body?.doctorId || req.user?.doctorId || null)
+      : (req.user?.doctorId || null);
     const lang = req.body?.lang === 'ar' ? 'ar' : 'fr';
     const platform = String(req.body?.platform || 'android').slice(0, 32);
 
@@ -121,14 +125,43 @@ router.delete('/register-device', verifyToken, async (req, res) => {
   }
 });
 
-// GET /api/notifications - Fetch synchronized notifications (Requires authentication)
+// GET /api/notifications - Fetch synchronized notifications (Requires authentication + strict tenant isolation)
 router.get('/', verifyToken, (req, res) => {
   try {
-    const { space, category, unread, doctorId, doctorName, patientId, userId } = req.query;
+    const { category, unread } = req.query;
     const role = (req.user?.role || '').toUpperCase();
     const isAdmin = role === 'ADMIN' || role === 'SUPER_ADMIN';
+    const isStaff = isAdmin || role === 'DOCTOR' || role === 'PRATICIEN' || role === 'SECRETARY' || role === 'SECRETAIRE';
+    const callerUid = req.user?.uuid || req.user?.id;
+
+    let space = req.query.space;
+    let doctorId = req.query.doctorId;
+    let doctorName = req.query.doctorName;
+    let patientId = req.query.patientId;
+    let userId = req.query.userId;
+
     if (space === 'admin' && !isAdmin) {
       return res.status(403).json({ success: false, message: 'Accès réservé aux administrateurs.' });
+    }
+
+    // SECURITY (IDOR): Non-admin callers may ONLY query their own tenant scope
+    if (!isAdmin) {
+      if (isStaff) {
+        doctorId = req.user?.doctorId || null;
+        doctorName = req.user?.name || '';
+        patientId = callerUid;
+        userId = callerUid;
+        if (!space || space === 'all') space = 'doctor';
+      } else {
+        if (space === 'doctor' || space === 'secretaire') {
+          return res.status(403).json({ success: false, error: 'IDOR_ACCESS_DENIED', message: 'Accès réservé aux praticiens.' });
+        }
+        space = 'patient';
+        doctorId = null;
+        doctorName = null;
+        patientId = callerUid;
+        userId = callerUid;
+      }
     }
     let list = db.data.notifications || [];
 
@@ -313,7 +346,24 @@ router.post('/', verifyToken, requireRole('DOCTOR', 'PRATICIEN', 'SECRETAIRE', '
   }
 });
 
-// PATCH /api/notifications/:id/read - Mark single notification as read or unread (Authenticated)
+function canAccessNotification(user, target) {
+  if (!user || !target) return false;
+  const role = String(user.role || '').toUpperCase();
+  if (role === 'ADMIN' || role === 'SUPER_ADMIN') return true;
+  const uid = String(user.uuid || user.id || '');
+  const docId = user.doctorId ? String(user.doctorId) : null;
+  if (target.space === 'doctor' || target.space === 'secretaire') {
+    return Boolean(docId && target.doctorId && String(target.doctorId) === docId);
+  }
+  if (target.space === 'patient') {
+    if (target.patientId && String(target.patientId) === uid) return true;
+    if (target.userId && String(target.userId) === uid) return true;
+    return !target.patientId && !target.userId;
+  }
+  return target.space === 'public' || target.space === 'all';
+}
+
+// PATCH /api/notifications/:id/read - Mark single notification as read or unread (Authenticated + Ownership)
 router.patch('/:id/read', verifyToken, (req, res) => {
   try {
     const { id } = req.params;
@@ -322,6 +372,9 @@ router.patch('/:id/read', verifyToken, (req, res) => {
     const target = list.find(n => n.id === id);
 
     if (target) {
+      if (!canAccessNotification(req.user, target)) {
+        return res.status(403).json({ success: false, error: 'IDOR_ACCESS_DENIED', message: 'Accès non autorisé à cette notification.' });
+      }
       target.read = read;
       db.save();
       db.syncToPostgres('notifications', 'update', target);
@@ -342,13 +395,20 @@ router.patch('/:id/read', verifyToken, (req, res) => {
   }
 });
 
-// POST /api/notifications/mark-all-read - Mark all notifications as read or unread (Authenticated)
+// POST /api/notifications/mark-all-read - Mark all notifications as read or unread (Authenticated + Tenant-Scoped)
 router.post(['/mark-all-read', '/mark-all-unread'], verifyToken, (req, res) => {
   try {
     const isUnreadRoute = req.path.includes('unread');
     const read = req.body?.read !== undefined ? Boolean(req.body.read) : !isUnreadRoute;
-    const { space, doctorId, doctorName } = req.body || {};
-    const patientId = req.body?.patientId || req.user?.uuid || req.user?.id;
+    const role = (req.user?.role || '').toUpperCase();
+    const isAdmin = role === 'ADMIN' || role === 'SUPER_ADMIN';
+    const isStaff = isAdmin || role === 'DOCTOR' || role === 'PRATICIEN' || role === 'SECRETARY' || role === 'SECRETAIRE';
+    const callerUid = req.user?.uuid || req.user?.id;
+
+    const space = isAdmin ? req.body?.space : (isStaff ? 'doctor' : 'patient');
+    const doctorId = isAdmin ? req.body?.doctorId : (isStaff ? (req.user?.doctorId || null) : null);
+    const doctorName = isAdmin ? req.body?.doctorName : (isStaff ? (req.user?.name || '') : '');
+    const patientId = isAdmin ? (req.body?.patientId || callerUid) : callerUid;
     const list = db.data.notifications || [];
 
     const activeDocName = (doctorName || '').toLowerCase().replace(/^(dr\.?|docteur)\s*/i, '').trim();
@@ -403,11 +463,18 @@ router.post(['/mark-all-read', '/mark-all-unread'], verifyToken, (req, res) => {
   }
 });
 
-// DELETE /api/notifications/:id - Delete single notification (Authenticated)
+// DELETE /api/notifications/:id - Delete single notification (Authenticated + Ownership)
 router.delete('/:id', verifyToken, (req, res) => {
   try {
     const { id } = req.params;
     let list = db.data.notifications || [];
+    const target = list.find(n => n.id === id);
+    if (!target) {
+      return res.status(404).json({ success: false, message: 'Notification introuvable.' });
+    }
+    if (!canAccessNotification(req.user, target)) {
+      return res.status(403).json({ success: false, error: 'IDOR_ACCESS_DENIED', message: 'Accès non autorisé à cette notification.' });
+    }
     const beforeCount = list.length;
     list = list.filter(n => n.id !== id);
 
@@ -429,17 +496,21 @@ router.delete('/:id', verifyToken, (req, res) => {
   }
 });
 
-// DELETE /api/notifications - Clear notifications for space (Authenticated; space=all requires ADMIN)
+// DELETE /api/notifications - Clear notifications for space (Authenticated + Tenant-Scoped)
 router.delete('/', verifyToken, (req, res) => {
   try {
-    const space = req.query.space || req.body?.space;
     const role = (req.user?.role || '').toUpperCase();
-    if ((!space || space === 'all') && role !== 'ADMIN' && role !== 'SUPER_ADMIN') {
+    const isAdmin = role === 'ADMIN' || role === 'SUPER_ADMIN';
+    const isStaff = isAdmin || role === 'DOCTOR' || role === 'PRATICIEN' || role === 'SECRETARY' || role === 'SECRETAIRE';
+    const callerUid = req.user?.uuid || req.user?.id;
+    const requestedSpace = req.query.space || req.body?.space;
+    if ((!requestedSpace || requestedSpace === 'all') && !isAdmin) {
       return res.status(403).json({ success: false, message: 'Seul un administrateur peut effacer toutes les notifications.' });
     }
-    const doctorId = req.query.doctorId || req.body?.doctorId;
-    const doctorName = req.query.doctorName || req.body?.doctorName;
-    const patientId = req.query.patientId || req.body?.patientId || req.user?.uuid || req.user?.id;
+    const space = isAdmin ? requestedSpace : (isStaff ? 'doctor' : 'patient');
+    const doctorId = isAdmin ? (req.query.doctorId || req.body?.doctorId) : (isStaff ? (req.user?.doctorId || null) : null);
+    const doctorName = isAdmin ? (req.query.doctorName || req.body?.doctorName) : (isStaff ? (req.user?.name || '') : '');
+    const patientId = isAdmin ? (req.query.patientId || req.body?.patientId || callerUid) : callerUid;
     const activeDocName = (doctorName || '').toLowerCase().replace(/^(dr\.?|docteur)\s*/i, '').trim();
 
     if (!space || space === 'all') {

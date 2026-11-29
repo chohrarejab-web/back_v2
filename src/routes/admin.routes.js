@@ -482,7 +482,7 @@ router.post('/praticiens/approve', async (req, res) => {
   }
 
   const doctorId = `doc-${Date.now()}`;
-  const activationToken = `ACT-${Date.now()}-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+  const activationToken = `ACT-${crypto.randomBytes(20).toString('hex')}`;
 
   db.update('praticienRequests', r => (r.id === id || r.uuid === id), {
     status: 'APPROVED',

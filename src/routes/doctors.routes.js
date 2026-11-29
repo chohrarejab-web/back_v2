@@ -1,4 +1,5 @@
 const express = require('express');
+const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
 const db = require('../config/database');
 const { recordAuditLog } = require('../middleware/security.middleware');
@@ -837,37 +838,63 @@ router.post(['/finalize-account', '/finalize'], (req, res) => {
 
     const normEmail = email.toLowerCase().trim();
 
-    // Verify request approval status: Doctor cannot activate if already finalized, still PENDING or REJECTED
+    // Verify request approval status & single-use activation token:
+    // SECURITY: Never allow unauthenticated doctor creation without an admin-approved request + valid token.
     const reqItem = db.findOne('praticienRequests', r => (r.email === normEmail || (id && (r.id === id || r.uuid === id))));
-    if (reqItem) {
-      if (reqItem.accountFinalized) {
-        return res.status(409).json({
-          success: false,
-          code: 'ALREADY_FINALIZED',
-          message: "Ce compte praticien a déjà été finalisé et activé. Ce lien à usage unique n'est plus actif."
-        });
-      }
-      if (reqItem.status === 'PENDING') {
-        return res.status(403).json({
-          success: false,
-          code: 'PENDING_REVIEW',
-          message: "Votre demande d'inscription est actuellement en cours d'examen par l'administration. Dès validation de votre dossier, vous recevrez votre lien d'activation."
-        });
-      }
-      if (reqItem.status === 'PENDING_DOCUMENTS') {
-        return res.status(403).json({
-          success: false,
-          code: 'PENDING_DOCUMENTS',
-          message: "Votre dossier est suspendu en attente de pièces justificatives complémentaires. Veuillez consulter l'e-mail officiel reçu."
-        });
-      }
-      if (reqItem.status === 'REJECTED') {
-        return res.status(403).json({
-          success: false,
-          code: 'REJECTED',
-          message: "Votre demande n'a pas été retenue par l'administration."
-        });
-      }
+    if (!reqItem) {
+      return res.status(403).json({
+        success: false,
+        code: 'APPROVAL_REQUIRED',
+        message: "Aucune demande praticien approuvée n'a été trouvée pour ce compte."
+      });
+    }
+    if (reqItem.accountFinalized) {
+      return res.status(409).json({
+        success: false,
+        code: 'ALREADY_FINALIZED',
+        message: "Ce compte praticien a déjà été finalisé et activé. Ce lien à usage unique n'est plus actif."
+      });
+    }
+    if (reqItem.status === 'PENDING') {
+      return res.status(403).json({
+        success: false,
+        code: 'PENDING_REVIEW',
+        message: "Votre demande d'inscription est actuellement en cours d'examen par l'administration. Dès validation de votre dossier, vous recevrez votre lien d'activation."
+      });
+    }
+    if (reqItem.status === 'PENDING_DOCUMENTS') {
+      return res.status(403).json({
+        success: false,
+        code: 'PENDING_DOCUMENTS',
+        message: "Votre dossier est suspendu en attente de pièces justificatives complémentaires. Veuillez consulter l'e-mail officiel reçu."
+      });
+    }
+    if (reqItem.status !== 'APPROVED') {
+      return res.status(403).json({
+        success: false,
+        code: 'REJECTED',
+        message: "Votre demande n'a pas été retenue par l'administration."
+      });
+    }
+
+    // Constant-time verification of activation token issued during admin approval
+    const expectedToken = String(reqItem.activationToken || '').trim();
+    const suppliedToken = String(token || '').trim();
+    if (!expectedToken || !suppliedToken) {
+      return res.status(403).json({
+        success: false,
+        code: 'INVALID_ACTIVATION_TOKEN',
+        message: "Lien d'activation invalide ou jeton manquant."
+      });
+    }
+    const expBuf = Buffer.from(expectedToken, 'utf8');
+    const supBuf = Buffer.from(suppliedToken, 'utf8');
+    if (expBuf.length !== supBuf.length || !crypto.timingSafeEqual(expBuf, supBuf)) {
+      return res.status(403).json({
+        success: false,
+        code: 'INVALID_ACTIVATION_TOKEN',
+        message: "Jeton d'activation invalide ou expiré."
+      });
     }
 
     const existingDoctorCheck = db.findOne('doctors', d => (d.email === normEmail || (id && (d.id === id || d.uuid === id))));
