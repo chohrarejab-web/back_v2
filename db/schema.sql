@@ -60,6 +60,7 @@ CREATE TABLE IF NOT EXISTS appointments (
     doctor_name VARCHAR(255),
     specialty VARCHAR(255),
     date VARCHAR(32),
+    date_iso VARCHAR(16),
     time VARCHAR(32),
     type VARCHAR(32) DEFAULT 'PRESENTIEL',
     fee VARCHAR(64) DEFAULT '70 TND',
@@ -67,6 +68,14 @@ CREATE TABLE IF NOT EXISTS appointments (
     status VARCHAR(32) DEFAULT 'CONFIRMED',
     created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
 );
+
+ALTER TABLE appointments ADD COLUMN IF NOT EXISTS date_iso VARCHAR(16);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uniq_appointments_active_slot
+    ON appointments (doctor_id, date_iso, time)
+    WHERE date_iso IS NOT NULL
+      AND date_iso <> ''
+      AND UPPER(COALESCE(status, 'CONFIRMED')) NOT IN ('CANCELLED', 'ANNULE');
 
 CREATE TABLE IF NOT EXISTS queue (
     id VARCHAR(64) PRIMARY KEY,

@@ -769,11 +769,12 @@ class Database {
         }
       } else if (collection === 'appointments') {
         if (action === 'insert' || action === 'update') {
+          const normalizedDateIso = item.dateIso || item.date_iso || null;
           await postgres.query(
-            `INSERT INTO appointments (id, patient_id, patient_name, patient_phone, doctor_id, doctor_name, specialty, date, time, type, fee, ticket_number, status, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
-             ON CONFLICT (id) DO UPDATE SET status = EXCLUDED.status, time = EXCLUDED.time;`,
-            [item.id, item.patientId, item.patientName, item.patientPhone || null, item.doctorId, item.doctorName, item.specialty || null, item.date, item.time, item.type || 'PRESENTIEL', item.fee || '70 TND', item.ticketNumber || null, item.status || 'CONFIRMED', item.createdAt || new Date().toISOString()]
+            `INSERT INTO appointments (id, patient_id, patient_name, patient_phone, doctor_id, doctor_name, specialty, date, date_iso, time, type, fee, ticket_number, status, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+             ON CONFLICT (id) DO UPDATE SET status = EXCLUDED.status, time = EXCLUDED.time, date_iso = COALESCE(EXCLUDED.date_iso, appointments.date_iso);`,
+            [item.id, item.patientId, item.patientName, item.patientPhone || null, item.doctorId, item.doctorName, item.specialty || null, item.date, normalizedDateIso, item.time, item.type || 'PRESENTIEL', item.fee || '70 TND', item.ticketNumber || null, item.status || 'CONFIRMED', item.createdAt || new Date().toISOString()]
           );
         } else if (action === 'remove') {
           await postgres.query(`DELETE FROM appointments WHERE id = $1;`, [item.id]);
@@ -1100,6 +1101,52 @@ class Database {
     }
     this.save();
     this.syncToPostgres(collection, 'insert', item);
+    return item;
+  }
+
+  /**
+   * Atomically insert an appointment with PostgreSQL UNIQUE index enforcement.
+   * When PostgreSQL is connected, awaits the INSERT first so concurrent writes
+   * across multiple server instances cannot double-book the same slot (PG 23505).
+   */
+  async insertAppointmentAtomic(item) {
+    if (postgres.isPostgresConnected()) {
+      const normalizedDateIso = item.dateIso || item.date_iso || null;
+      try {
+        await postgres.query(
+          `INSERT INTO appointments (id, patient_id, patient_name, patient_phone, doctor_id, doctor_name, specialty, date, date_iso, time, type, fee, ticket_number, status, created_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15);`,
+          [
+            item.id,
+            item.patientId,
+            item.patientName,
+            item.patientPhone || null,
+            item.doctorId,
+            item.doctorName,
+            item.specialty || null,
+            item.date,
+            normalizedDateIso,
+            item.time,
+            item.type || 'PRESENTIEL',
+            item.fee || '70 TND',
+            item.ticketNumber || null,
+            item.status || 'CONFIRMED',
+            item.createdAt || new Date().toISOString()
+          ]
+        );
+      } catch (err) {
+        if (err && err.code === '23505') {
+          const conflictErr = new Error('SLOT_CONFLICT');
+          conflictErr.code = 'SLOT_CONFLICT';
+          throw conflictErr;
+        }
+        throw err;
+      }
+    }
+
+    if (!this.data.appointments) this.data.appointments = [];
+    this.data.appointments.unshift(item);
+    this.save();
     return item;
   }
 

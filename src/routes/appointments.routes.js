@@ -6,8 +6,34 @@ const { validateBody } = require('../middleware/validate.middleware');
 const { broadcastNotification } = require('./notifications.routes');
 const EmailService = require('../services/email.service');
 const WhatsAppService = require('../services/whatsapp.service');
+const {
+  buildSlotKey,
+  withSlotLock,
+  getIdempotentResponse,
+  setIdempotentResponse,
+  allocateDailyTicket
+} = require('../utils/concurrency');
 
 const router = express.Router();
+
+// Emit a lightweight, PII-free slot availability change event to all viewers of this doctor
+function emitSlotUpdate(io, { doctorId, dateIso, time, status }) {
+  if (!io || !doctorId || !time) return;
+  let cleanTime = String(time).trim().replace('h', ':');
+  if (/^\d:\d\d$/.test(cleanTime)) cleanTime = '0' + cleanTime;
+  const payload = {
+    doctorId,
+    dateIso: dateIso || null,
+    time: cleanTime,
+    status: status || 'BOOKED', // 'BOOKED' | 'BLOCKED' | 'FREED'
+    ts: Date.now()
+  };
+  io.to(`public:doctor:${doctorId}`)
+    .to(`doctor:${doctorId}`)
+    .to(`cabinet:${doctorId}`)
+    .emit('slot:updated', payload);
+  io.emit('slot:updated', payload);
+}
 
 // Helper to safely get YYYY-MM-DD in local time
 function getLocalIsoDate(d = new Date()) {
@@ -348,9 +374,15 @@ router.get('/', verifyToken, (req, res) => {
   });
 });
 
-// POST /api/appointments - Book appointment with anti-conflict lock
-router.post('/', optionalToken, (req, res) => {
+// POST /api/appointments - Book appointment (Race-Condition Safe: Slot Mutex + PG Unique Index + Idempotency)
+router.post('/', optionalToken, async (req, res) => {
   try {
+    const idempotencyKey = req.headers['idempotency-key'] || req.body?.idempotencyKey || null;
+    const cachedIdempotent = getIdempotentResponse(idempotencyKey);
+    if (cachedIdempotent) {
+      return res.status(cachedIdempotent.status).json(cachedIdempotent.body);
+    }
+
     let cleanDate = (req.body.date || 'Aujourd\'hui').trim();
     let cleanTime = (req.body.time || req.body.slotTime || '10:00').trim();
 
@@ -391,129 +423,184 @@ router.post('/', optionalToken, (req, res) => {
     }
 
     const isPointage = req.body.source === 'POINTAGE_COMPTOIR' || req.body.isWalkIn === true || req.body.status === 'EN_ATTENTE';
+    const slotKey = isPointage
+      ? `walkin::${doctorId || doctorName}::${Date.now()}`
+      : buildSlotKey(doctorId || doctorName, dateIso, time);
 
-    if (!isPointage) {
-      // Past Time Check: do not allow booking for a time that has already passed
-      const now = new Date();
-      const todayIso = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
-      if (dateIso && dateIso < todayIso) {
-        return res.status(400).json({
-          success: false,
-          message: 'Impossible de réserver un créneau dans le passé.'
-        });
+    const lockResult = await withSlotLock(slotKey, async () => {
+      // Re-check idempotency inside lock in case an identical retry arrived concurrently
+      const lockedCached = getIdempotentResponse(idempotencyKey);
+      if (lockedCached) {
+        return { earlyResponse: lockedCached };
       }
-      if (dateIso && dateIso === todayIso) {
-        const currentMinutes = now.getHours() * 60 + now.getMinutes();
-        const parts = time.replace('h', ':').split(':');
-        const timeMinutes = parseInt(parts[0], 10) * 60 + parseInt(parts[1] || '0', 10);
-        if (timeMinutes <= currentMinutes) {
-          return res.status(400).json({
-            success: false,
-            message: 'Ce créneau horaire est déjà passé pour aujourd\'hui. Veuillez choisir un créneau ultérieur.'
-          });
+
+      if (!isPointage) {
+        // Past Time Check: do not allow booking for a time that has already passed
+        const now = new Date();
+        const todayIso = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+        if (dateIso && dateIso < todayIso) {
+          return {
+            earlyResponse: {
+              status: 400,
+              body: { success: false, message: 'Impossible de réserver un créneau dans le passé.' }
+            }
+          };
+        }
+        if (dateIso && dateIso === todayIso) {
+          const currentMinutes = now.getHours() * 60 + now.getMinutes();
+          const parts = time.replace('h', ':').split(':');
+          const timeMinutes = parseInt(parts[0], 10) * 60 + parseInt(parts[1] || '0', 10);
+          if (timeMinutes <= currentMinutes) {
+            return {
+              earlyResponse: {
+                status: 400,
+                body: {
+                  success: false,
+                  message: 'Ce créneau horaire est déjà passé pour aujourd\'hui. Veuillez choisir un créneau ultérieur.'
+                }
+              }
+            };
+          }
+        }
+
+        // Anti-Conflict Check inside per-slot mutex
+        const conflict = db.findOne('appointments', a => {
+          const isSameDoctor = (a.doctorId === doctorId || a.doctorName === doctorName || (doctorId === 'doc-1' && (!a.doctorId || a.doctorId === 'doc-1')));
+          if (!isSameDoctor) return false;
+          const aIso = a.dateIso || normalizeAppointmentDate(a.date);
+          const isSameDate = (aIso === dateIso || a.date === date);
+          let aTime = (a.time || '').trim().replace('h', ':');
+          if (/^\d:\d\d$/.test(aTime)) aTime = '0' + aTime;
+          const isSameTime = (aTime === time || a.time === time);
+          return isSameDate && isSameTime && a.status !== 'CANCELLED';
+        });
+
+        if (conflict) {
+          if (conflict.status === 'BLOCKED') {
+            return {
+              earlyResponse: {
+                status: 409,
+                body: {
+                  success: false,
+                  conflict: true,
+                  message: `Le créneau horaire ${time} (${date}) a été bloqué par le médecin (${conflict.patientName || 'Indisponible'}) et n'est pas réservable.`
+                }
+              }
+            };
+          }
+          return {
+            earlyResponse: {
+              status: 409,
+              body: {
+                success: false,
+                conflict: true,
+                message: `Le créneau horaire ${time} (${date}) est déjà réservé par un autre patient. Veuillez choisir un autre créneau.`,
+                messageAr: `الموعد ${time} (${date}) محجوز مسبقاً من طرف مريض آخر. يرجى اختيار موعد آخر.`
+              }
+            }
+          };
         }
       }
 
-      // Anti-Conflict Check: ensure the slot is not taken by another patient or blocked by the doctor
-      const conflict = db.findOne('appointments', a => {
-        const isSameDoctor = (a.doctorId === doctorId || a.doctorName === doctorName || (doctorId === 'doc-1' && (!a.doctorId || a.doctorId === 'doc-1')));
-        if (!isSameDoctor) return false;
-        const aIso = a.dateIso || normalizeAppointmentDate(a.date);
-        const isSameDate = (aIso === dateIso || a.date === date);
-        let aTime = (a.time || '').trim().replace('h', ':');
-        if (/^\d:\d\d$/.test(aTime)) aTime = '0' + aTime;
-        const isSameTime = (aTime === time || a.time === time);
-        return isSameDate && isSameTime && a.status !== 'CANCELLED';
-      });
+      const targetDateIso = dateIso || (date ? String(date).slice(0, 10) : new Date().toISOString().slice(0, 10));
+      const { nextRank, ticketStr } = allocateDailyTicket(db, doctorId || 'doc-1', doctorName, targetDateIso);
 
-      if (conflict) {
-        if (conflict.status === 'BLOCKED') {
-          return res.status(409).json({
-            success: false,
-            conflict: true,
-            message: `Le créneau horaire ${time} (${date}) a été bloqué par le médecin (${conflict.patientName || 'Indisponible'}) et n'est pas réservable.`
-          });
+      // SECURITY: the consultation price is ALWAYS taken from the doctor's record on the server.
+      const feeDoctor = db.findOne('doctors', d => (doctorId && (d.id === doctorId || d.uuid === doctorId)) || (!doctorId && doctorName && d.name === doctorName));
+      const feeDigits = parseInt(String(feeDoctor?.fee ?? '70').replace(/\D/g, ''), 10);
+      const authoritativeFee = `${(feeDigits >= 0 && feeDigits <= 1000) ? feeDigits : 70} TND`;
+
+      const CLIENT_ALLOWED_STATUS = ['CONFIRMED', 'EN_ATTENTE'];
+      const safeStatus = CLIENT_ALLOWED_STATUS.includes(req.body.status) ? req.body.status : null;
+
+      const newAppointment = {
+        id: req.body.id || `apt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        patientId: req.user ? req.user.uuid : (req.body.patientId || `usr-guest-${Date.now()}`),
+        bookerId: bookerId || (req.user ? req.user.uuid : (req.body.patientId || null)),
+        bookerName: bookerName || (req.user ? req.user.name : null),
+        bookedFor: bookedFor || 'self',
+        relative: Boolean(relative),
+        relation: relation || 'SELF',
+        patientName,
+        patientPhone,
+        doctorId: doctorId || 'doc-1',
+        doctorName: doctorName || 'Dr. Selim Ben Ali',
+        specialty: specialty || 'Cardiologie',
+        date,
+        dateIso: targetDateIso,
+        time,
+        type,
+        fee: authoritativeFee,
+        motif,
+        source: req.body.source || (isPointage ? 'POINTAGE_COMPTOIR' : 'ONLINE'),
+        ticketNumber: req.body.ticketNumber || ticketStr,
+        status: safeStatus || (isPointage ? 'EN_ATTENTE' : 'CONFIRMED'),
+        createdAt: new Date().toISOString()
+      };
+
+      try {
+        await db.insertAppointmentAtomic(newAppointment);
+      } catch (insertErr) {
+        if (insertErr && insertErr.code === 'SLOT_CONFLICT') {
+          return {
+            earlyResponse: {
+              status: 409,
+              body: {
+                success: false,
+                conflict: true,
+                message: `Le créneau horaire ${time} (${date}) vient d'être réservé par un autre patient. Veuillez choisir un autre créneau.`,
+                messageAr: `تم حجز الموعد ${time} (${date}) للتو من طرف مريض آخر. يرجى اختيار موعد آخر.`
+              }
+            }
+          };
         }
-        return res.status(409).json({
-          success: false,
-          conflict: true,
-          message: `Le créneau horaire ${time} (${date}) est déjà réservé par un autre patient. Veuillez choisir un autre créneau.`,
-          messageAr: `الموعد ${time} (${date}) محجوز مسبقاً من طرف مريض آخر. يرجى اختيار موعد آخر.`
-        });
+        throw insertErr;
       }
+
+      const queueEntry = {
+        uuid: `q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        appointmentId: newAppointment.id,
+        patient: patientName,
+        doctor: newAppointment.doctorName,
+        doctorId: newAppointment.doctorId,
+        rank: nextRank,
+        stage: 'SALLE_D_ATTENTE',
+        ticket: ticketStr,
+        time,
+        dateIso: targetDateIso,
+        createdAt: new Date().toISOString(),
+        bookedFor: newAppointment.bookedFor,
+        relation: newAppointment.relation
+      };
+      db.insert('queue', queueEntry);
+
+      const responseBody = {
+        success: true,
+        message: 'Rendez-vous réservé avec succès !',
+        data: newAppointment,
+        queueEntry
+      };
+      setIdempotentResponse(idempotencyKey, 201, responseBody);
+
+      return { newAppointment, queueEntry, responseBody };
+    });
+
+    if (lockResult.earlyResponse) {
+      return res.status(lockResult.earlyResponse.status).json(lockResult.earlyResponse.body);
     }
 
-    const targetDateIso = dateIso || (date ? String(date).slice(0, 10) : new Date().toISOString().slice(0, 10));
-    const currentQueue = db.get('queue') || [];
-    // Reset ticket numbering to start strictly from 1 every day for each doctor
-    const todayDoctorQueue = currentQueue.filter(q => {
-      const matchDoc = q.doctorId === doctorId || q.doctor === doctorName;
-      const qDate = q.dateIso || (q.createdAt ? q.createdAt.slice(0, 10) : null) || (q.uuid ? (function(u){ const ts = parseInt(String(u).replace(/\D/g, ''), 10); return ts ? new Date(ts).toISOString().slice(0, 10) : null; })(q.uuid) : null);
-      return matchDoc && qDate === targetDateIso;
-    });
-    const nextRank = todayDoctorQueue.length + 1;
-    const ticketStr = `N° ${String(nextRank).padStart(2, '0')}`;
+    const { newAppointment, queueEntry } = lockResult;
 
-    // SECURITY: the consultation price is ALWAYS taken from the doctor's record on the server.
-    // Any "fee" sent by the client is ignored (prevents price tampering).
-    const feeDoctor = db.findOne('doctors', d => (doctorId && (d.id === doctorId || d.uuid === doctorId)) || (!doctorId && doctorName && d.name === doctorName));
-    const feeDigits = parseInt(String(feeDoctor?.fee ?? '70').replace(/\D/g, ''), 10);
-    const authoritativeFee = `${(feeDigits >= 0 && feeDigits <= 1000) ? feeDigits : 70} TND`;
-
-    // SECURITY: clients may only create CONFIRMED or EN_ATTENTE (walk-in) appointments.
-    const CLIENT_ALLOWED_STATUS = ['CONFIRMED', 'EN_ATTENTE'];
-    const safeStatus = CLIENT_ALLOWED_STATUS.includes(req.body.status) ? req.body.status : null;
-
-    const newAppointment = {
-      id: req.body.id || `apt-${Date.now()}`,
-      patientId: req.user ? req.user.uuid : (req.body.patientId || `usr-guest-${Date.now()}`),
-      bookerId: bookerId || (req.user ? req.user.uuid : (req.body.patientId || null)),
-      bookerName: bookerName || (req.user ? req.user.name : null),
-      bookedFor: bookedFor || 'self',
-      relative: Boolean(relative),
-      relation: relation || 'SELF',
-      patientName,
-      patientPhone,
-      doctorId: doctorId || 'doc-1',
-      doctorName: doctorName || 'Dr. Selim Ben Ali',
-      specialty: specialty || 'Cardiologie',
-      date,
-      dateIso,
-      time,
-      type,
-      fee: authoritativeFee,
-      motif,
-      source: req.body.source || (isPointage ? 'POINTAGE_COMPTOIR' : 'ONLINE'),
-      ticketNumber: req.body.ticketNumber || ticketStr,
-      status: safeStatus || (isPointage ? 'EN_ATTENTE' : 'CONFIRMED'),
-      createdAt: new Date().toISOString()
-    };
-
-    db.insert('appointments', newAppointment);
-
-    // Add entry to the live waiting room queue
-    const queueEntry = {
-      uuid: `q-${Date.now()}`,
-      appointmentId: newAppointment.id,
-      patient: patientName,
-      doctor: newAppointment.doctorName,
-      doctorId: newAppointment.doctorId,
-      rank: nextRank,
-      stage: 'SALLE_D_ATTENTE',
-      ticket: ticketStr,
-      time,
-      dateIso: targetDateIso,
-      createdAt: new Date().toISOString(),
-      bookedFor: newAppointment.bookedFor,
-      relation: newAppointment.relation
-    };
-    db.insert('queue', queueEntry);
-
-    // Broadcast WebSocket event if io is attached
+    // Broadcast WebSocket event if io is attached (including PII-free live slot update)
     const io = req.app.get('io');
     if (io) {
+      emitSlotUpdate(io, {
+        doctorId: newAppointment.doctorId,
+        dateIso: newAppointment.dateIso,
+        time: newAppointment.time,
+        status: 'BOOKED'
+      });
       io.emit('queue:updated', { queue: db.get('queue'), delayMinutes: db.get('delayMinutes') });
-      // Broadcast to doctor rooms and globally so patient reservation calendars update live
       io.emit('appointment:new', newAppointment);
       if (newAppointment.doctorId) {
         io.to(`doctor:${newAppointment.doctorId}`).to(`cabinet:${newAppointment.doctorId}`).to('admin').emit('appointment:new', newAppointment);
@@ -865,7 +952,7 @@ router.get('/available-slots-batch/:doctorId', (req, res) => {
 });
 
 // POST /api/appointments/block - Block a slot for emergency or doctor unavailability (Staff only)
-router.post('/block', verifyToken, requireRole('DOCTOR', 'PRATICIEN', 'SECRETAIRE', 'SECRETARY', 'ADMIN', 'SUPER_ADMIN'), (req, res) => {
+router.post('/block', verifyToken, requireRole('DOCTOR', 'PRATICIEN', 'SECRETAIRE', 'SECRETARY', 'ADMIN', 'SUPER_ADMIN'), async (req, res) => {
   try {
     let {
       doctorId = 'doc-1',
@@ -879,50 +966,83 @@ router.post('/block', verifyToken, requireRole('DOCTOR', 'PRATICIEN', 'SECRETAIR
     let cleanTime = (time || '11:00').trim().replace('h', ':');
     if (/^\d:\d\d$/.test(cleanTime)) cleanTime = '0' + cleanTime;
     const targetIso = dateIso || normalizeAppointmentDate(date);
+    const slotKey = buildSlotKey(doctorId, targetIso, cleanTime);
 
-    const existing = db.findOne('appointments', a => {
-      const isSameDoc = (a.doctorId === doctorId || a.doctorName === doctorName || (doctorId === 'doc-1' && (!a.doctorId || a.doctorId === 'doc-1')));
-      if (!isSameDoc) return false;
-      const aIso = a.dateIso || normalizeAppointmentDate(a.date);
-      const isSameDate = (aIso === targetIso || a.date === date);
-      let aTime = (a.time || '').trim().replace('h', ':');
-      if (/^\d:\d\d$/.test(aTime)) aTime = '0' + aTime;
-      return isSameDate && aTime === cleanTime && a.status !== 'CANCELLED';
+    const blockResult = await withSlotLock(slotKey, async () => {
+      const existing = db.findOne('appointments', a => {
+        const isSameDoc = (a.doctorId === doctorId || a.doctorName === doctorName || (doctorId === 'doc-1' && (!a.doctorId || a.doctorId === 'doc-1')));
+        if (!isSameDoc) return false;
+        const aIso = a.dateIso || normalizeAppointmentDate(a.date);
+        const isSameDate = (aIso === targetIso || a.date === date);
+        let aTime = (a.time || '').trim().replace('h', ':');
+        if (/^\d:\d\d$/.test(aTime)) aTime = '0' + aTime;
+        return isSameDate && aTime === cleanTime && a.status !== 'CANCELLED';
+      });
+
+      if (existing) {
+        if (existing.status === 'BLOCKED') {
+          return { early: { status: 200, body: { success: true, message: 'Ce créneau est déjà bloqué.', data: existing } } };
+        }
+        return {
+          early: {
+            status: 409,
+            body: {
+              success: false,
+              message: `Le créneau ${cleanTime} (${date}) est déjà réservé par un patient (${existing.patientName}).`,
+              messageAr: `الموعد ${cleanTime} (${date}) محجوز مسبقاً من طرف مريض (${existing.patientName}).`
+            }
+          }
+        };
+      }
+
+      const blockedApt = {
+        id: `apt-block-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        patientId: 'sys-blocked',
+        patientName: reason,
+        patientPhone: '—',
+        doctorId,
+        doctorName,
+        specialty: 'Cabinet',
+        date,
+        dateIso: targetIso,
+        time: cleanTime,
+        type: 'BLOQUE',
+        fee: '0 TND',
+        ticketNumber: '—',
+        status: 'BLOCKED',
+        createdAt: new Date().toISOString()
+      };
+
+      try {
+        await db.insertAppointmentAtomic(blockedApt);
+      } catch (err) {
+        if (err && err.code === 'SLOT_CONFLICT') {
+          return {
+            early: {
+              status: 409,
+              body: {
+                success: false,
+                message: `Le créneau ${cleanTime} (${date}) vient d'être réservé par un patient.`,
+                messageAr: `تم حجز الموعد ${cleanTime} (${date}) للتو من طرف مريض.`
+              }
+            }
+          };
+        }
+        throw err;
+      }
+
+      return { blockedApt };
     });
 
-    if (existing) {
-      if (existing.status === 'BLOCKED') {
-        return res.status(200).json({ success: true, message: 'Ce créneau est déjà bloqué.', data: existing });
-      }
-      return res.status(409).json({
-        success: false,
-        message: `Le créneau ${cleanTime} (${date}) est déjà réservé par un patient (${existing.patientName}).`,
-        messageAr: `الموعد ${cleanTime} (${date}) محجوز مسبقاً من طرف مريض (${existing.patientName}).`
-      });
+    if (blockResult.early) {
+      return res.status(blockResult.early.status).json(blockResult.early.body);
     }
 
-    const blockedApt = {
-      id: `apt-block-${Date.now()}`,
-      patientId: 'sys-blocked',
-      patientName: reason,
-      patientPhone: '—',
-      doctorId,
-      doctorName,
-      specialty: 'Cabinet',
-      date,
-      dateIso: targetIso,
-      time: cleanTime,
-      type: 'BLOQUE',
-      fee: '0 TND',
-      ticketNumber: '—',
-      status: 'BLOCKED',
-      createdAt: new Date().toISOString()
-    };
-
-    db.insert('appointments', blockedApt);
+    const { blockedApt } = blockResult;
 
     const io = req.app.get('io');
     if (io) {
+      emitSlotUpdate(io, { doctorId, dateIso: targetIso, time: cleanTime, status: 'BLOCKED' });
       io.emit('appointment:new', blockedApt);
       io.emit('slot:blocked', {
         id: blockedApt.id,
@@ -1081,6 +1201,14 @@ router.patch('/:id', verifyToken, (req, res) => {
 
     const io = req.app.get('io');
     if (io) {
+      if (status === 'CANCELLED' && apt && apt.doctorId && apt.time) {
+        emitSlotUpdate(io, {
+          doctorId: apt.doctorId,
+          dateIso: apt.dateIso || normalizeAppointmentDate(apt.date),
+          time: apt.time,
+          status: 'FREED'
+        });
+      }
       io.emit('appointment:updated', { id: targetId, updates });
       io.emit('queue:updated', { queue: db.get('queue'), delayMinutes: db.get('delayMinutes') });
     }
@@ -1247,6 +1375,12 @@ router.all(['/:id', '/:id/cancel'], verifyToken, (req, res, next) => {
       time: apt.time
     });
     if (apt.doctorId) {
+      emitSlotUpdate(io, {
+        doctorId: apt.doctorId,
+        dateIso: apt.dateIso || normalizeAppointmentDate(apt.date),
+        time: apt.time,
+        status: 'FREED'
+      });
       io.to(`doctor:${apt.doctorId}`).to(`cabinet:${apt.doctorId}`).to('admin').emit('appointment:cancelled', {
         id: req.params.id,
         doctorId: apt.doctorId,
