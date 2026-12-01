@@ -658,17 +658,24 @@ router.post('/', optionalToken, async (req, res) => {
         if (docUser) doctorEmail = docUser.email;
       }
 
+      const rawOrigin = req.headers.origin || '';
+      const safeHostUrl = (rawOrigin && !rawOrigin.includes('localhost') && !rawOrigin.includes('127.0.0.1'))
+        ? rawOrigin
+        : (process.env.CLIENT_URL || 'https://maw3edi.com');
+
       // 1. Send automatic confirmation to patient
-      EmailService.sendAppointmentConfirmationEmail({
-        appointment: newAppointment,
-        patientEmail,
-        doctor: doctorObj,
-        hostUrl: req.headers.origin || 'http://localhost:5173'
-      }).then(resEmail => {
-        console.log(`[Appointments] ✉️ Confirmation email automatically dispatched to patient ${patientEmail} (Status: ${resEmail?.emailRecord?.status || 'OK'})`);
-      }).catch(err => {
-        console.error('[Appointments] ❌ Automatic patient email dispatch error:', err.message);
-      });
+      if (patientEmail) {
+        EmailService.sendAppointmentConfirmationEmail({
+          appointment: newAppointment,
+          patientEmail,
+          doctor: doctorObj,
+          hostUrl: safeHostUrl
+        }).then(resEmail => {
+          console.log(`[Appointments] ✉️ Confirmation email automatically dispatched to patient ${patientEmail} (Status: ${resEmail?.emailRecord?.status || 'OK'})`);
+        }).catch(err => {
+          console.error('[Appointments] ❌ Automatic patient email dispatch error:', err.message);
+        });
+      }
 
       // 2. Send notification to doctor if email is known
       if (doctorEmail) {
@@ -676,7 +683,7 @@ router.post('/', optionalToken, async (req, res) => {
           appointment: newAppointment,
           doctorEmail,
           doctorName: newAppointment.doctorName,
-          hostUrl: req.headers.origin || 'http://localhost:5173'
+          hostUrl: safeHostUrl
         }).then(resDoc => {
           console.log(`[Appointments] ✉️ Notification email automatically dispatched to doctor ${doctorEmail}`);
         }).catch(err => {
