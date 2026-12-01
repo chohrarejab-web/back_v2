@@ -1120,12 +1120,16 @@ router.patch('/:id', verifyToken, (req, res) => {
     }
 
     const updates = {};
-    const allowed = ['status', 'notes', 'total', 'fee', 'statut', 'completedAt', 'paid', 'paymentStatus', 'callTime', 'calledAt'];
+    const allowed = [
+      'status', 'notes', 'total', 'fee', 'statut', 'completedAt', 'paid', 'paymentStatus',
+      'callTime', 'calledAt', 'billingDetails', 'partPatient', 'partCnam', 'mode', 'cnam',
+      'acte', 'extraActs', 'isFreeControl', 'motif'
+    ];
     allowed.forEach(k => {
       if (req.body[k] !== undefined) updates[k] = req.body[k];
     });
     // SECURITY: non-staff callers (patients) can ONLY change the status to CANCELLED —
-    // never fee / paid / paymentStatus / total.
+    // never fee / paid / paymentStatus / total / billingDetails.
     if (!callerIsStaff) {
       Object.keys(updates).forEach(k => { if (k !== 'status') delete updates[k]; });
     }
@@ -1138,9 +1142,36 @@ router.patch('/:id', verifyToken, (req, res) => {
 
     if (status === 'COMPLETED') {
       updates.status = 'COMPLETED';
-      updates.statut = updates.statut || 'Terminée & Réglée';
-      updates.paid = true;
+      const isUnpaid = updates.paymentStatus === 'UNPAID' || updates.mode === 'Impayé';
+      updates.paymentStatus = isUnpaid ? 'UNPAID' : 'PAID';
+      updates.paid = !isUnpaid;
+      updates.statut = updates.statut || (isUnpaid ? 'Terminée (Impayé)' : 'Terminée & Réglée');
       updates.completedAt = updates.completedAt || new Date().toISOString();
+
+      if (updates.total !== undefined && updates.total !== null && !Number.isNaN(Number(updates.total))) {
+        const cleanTotal = Math.max(0, Math.round(Number(updates.total) * 100) / 100);
+        updates.total = cleanTotal;
+        updates.fee = `${cleanTotal} TND`;
+      }
+
+      // Assemble structured billingDetails JSONB for PostgreSQL persistence
+      const existingBilling = (updates.billingDetails && typeof updates.billingDetails === 'object') ? updates.billingDetails : {};
+      updates.billingDetails = {
+        ...existingBilling,
+        total: updates.total !== undefined ? updates.total : existingBilling.total,
+        partPatient: updates.partPatient !== undefined ? Number(updates.partPatient) : existingBilling.partPatient,
+        partCnam: updates.partCnam !== undefined ? Number(updates.partCnam) : existingBilling.partCnam,
+        mode: updates.mode || existingBilling.mode || 'Espèces',
+        cnam: updates.cnam !== undefined ? Boolean(updates.cnam) : existingBilling.cnam,
+        acte: updates.acte || updates.motif || existingBilling.acte,
+        extraActs: Array.isArray(updates.extraActs) ? updates.extraActs : (existingBilling.extraActs || []),
+        isFreeControl: Boolean(updates.isFreeControl || existingBilling.isFreeControl),
+        paymentStatus: updates.paymentStatus,
+        statut: updates.statut,
+        paid: updates.paid,
+        notes: updates.notes || existingBilling.notes || '',
+        completedAt: updates.completedAt
+      };
     }
 
     if (status === 'CANCELLED' && apt && apt.status !== 'BLOCKED') {

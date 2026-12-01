@@ -66,6 +66,7 @@ CREATE TABLE IF NOT EXISTS appointments (
     fee VARCHAR(64) DEFAULT '70 TND',
     ticket_number VARCHAR(64),
     status VARCHAR(32) DEFAULT 'CONFIRMED',
+    billing_details JSONB,
     created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -289,6 +290,7 @@ CREATE INDEX IF NOT EXISTS idx_device_tokens_doctor ON device_tokens(doctor_id);
 -- Idempotent column upgrades for existing tables (safe to re-run)
 ALTER TABLE doctors ADD COLUMN IF NOT EXISTS active BOOLEAN DEFAULT TRUE;
 ALTER TABLE doctors ADD COLUMN IF NOT EXISTS account_finalized BOOLEAN DEFAULT TRUE;
+ALTER TABLE appointments ADD COLUMN IF NOT EXISTS billing_details JSONB;
 ALTER TABLE praticien_requests ADD COLUMN IF NOT EXISTS signature TEXT;
 ALTER TABLE praticien_requests ADD COLUMN IF NOT EXISTS signature_data TEXT;
 ALTER TABLE praticien_requests ADD COLUMN IF NOT EXISTS doctor_id VARCHAR(64);

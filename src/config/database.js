@@ -508,17 +508,35 @@ class Database {
 
       const aRes = await postgres.query('SELECT * FROM appointments;');
       if (aRes.rows && aRes.rows.length) {
-        this.data.appointments = aRes.rows.map(a => ({
-          ...a,
-          patientId: a.patient_id,
-          patientName: a.patient_name,
-          patientPhone: a.patient_phone,
-          doctorId: a.doctor_id,
-          doctorName: a.doctor_name,
-          ticketNumber: a.ticket_number,
-          createdAt: a.created_at,
-          dateIso: a.date_iso || a.dateIso || null
-        }));
+        this.data.appointments = aRes.rows.map(a => {
+          const billing = a.billing_details || a.billingDetails || null;
+          return {
+            ...a,
+            ...(billing && typeof billing === 'object' ? {
+              total: billing.total,
+              partPatient: billing.partPatient,
+              partCnam: billing.partCnam,
+              mode: billing.mode,
+              cnam: billing.cnam,
+              acte: billing.acte,
+              extraActs: billing.extraActs,
+              isFreeControl: billing.isFreeControl,
+              paymentStatus: billing.paymentStatus,
+              statut: billing.statut,
+              paid: billing.paid,
+              notes: billing.notes || a.notes
+            } : {}),
+            billingDetails: billing,
+            patientId: a.patient_id,
+            patientName: a.patient_name,
+            patientPhone: a.patient_phone,
+            doctorId: a.doctor_id,
+            doctorName: a.doctor_name,
+            ticketNumber: a.ticket_number,
+            createdAt: a.created_at,
+            dateIso: a.date_iso || a.dateIso || null
+          };
+        });
       }
 
       const qRes = await postgres.query('SELECT * FROM queue;');
@@ -772,11 +790,12 @@ class Database {
       } else if (collection === 'appointments') {
         if (action === 'insert' || action === 'update') {
           const normalizedDateIso = item.dateIso || item.date_iso || null;
+          const billingJson = item.billingDetails ? JSON.stringify(item.billingDetails) : null;
           await postgres.query(
-            `INSERT INTO appointments (id, patient_id, patient_name, patient_phone, doctor_id, doctor_name, specialty, date, date_iso, time, type, fee, ticket_number, status, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
-             ON CONFLICT (id) DO UPDATE SET status = EXCLUDED.status, time = EXCLUDED.time, date_iso = COALESCE(EXCLUDED.date_iso, appointments.date_iso);`,
-            [item.id, item.patientId, item.patientName, item.patientPhone || null, item.doctorId, item.doctorName, item.specialty || null, item.date, normalizedDateIso, item.time, item.type || 'PRESENTIEL', item.fee || '70 TND', item.ticketNumber || null, item.status || 'CONFIRMED', item.createdAt || new Date().toISOString()]
+            `INSERT INTO appointments (id, patient_id, patient_name, patient_phone, doctor_id, doctor_name, specialty, date, date_iso, time, type, fee, ticket_number, status, billing_details, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+             ON CONFLICT (id) DO UPDATE SET status = EXCLUDED.status, time = EXCLUDED.time, fee = EXCLUDED.fee, date_iso = COALESCE(EXCLUDED.date_iso, appointments.date_iso), billing_details = COALESCE(EXCLUDED.billing_details, appointments.billing_details);`,
+            [item.id, item.patientId, item.patientName, item.patientPhone || null, item.doctorId, item.doctorName, item.specialty || null, item.date, normalizedDateIso, item.time, item.type || 'PRESENTIEL', item.fee || '70 TND', item.ticketNumber || null, item.status || 'CONFIRMED', billingJson, item.createdAt || new Date().toISOString()]
           );
         } else if (action === 'remove') {
           await postgres.query(`DELETE FROM appointments WHERE id = $1;`, [item.id]);
