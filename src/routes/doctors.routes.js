@@ -62,21 +62,30 @@ router.get('/', (req, res) => {
 
     // Public directory & search bar: Exclude unfinalized / unactivated practitioner accounts
     if (includeUnfinalized !== 'true') {
+      const allRequests = db.get('praticienRequests') || [];
       doctors = doctors.filter(doc => {
         // If explicitly flagged as unfinalized or inactive, exclude from public results
         if (doc.accountFinalized === false || doc.active === false) {
           return false;
         }
 
-        // If doctor has an associated unfinalized registration request in praticienRequests, exclude
-        const normEmail = (doc.email || '').toLowerCase().trim();
-        const linkedReq = db.findOne('praticienRequests', r => 
-          (r.doctorId && (r.doctorId === doc.id || r.doctorId === doc.uuid)) ||
-          (normEmail && r.email && r.email.toLowerCase().trim() === normEmail)
+        // Match registration request by exact doctorId first so an older unfinalized
+        // request sharing the same email never hides a newly finalized doctor account.
+        const byDoctorId = allRequests.find(r =>
+          r.doctorId && (r.doctorId === doc.id || r.doctorId === doc.uuid)
         );
+        if (byDoctorId) {
+          return byDoctorId.accountFinalized === true;
+        }
 
-        if (linkedReq && linkedReq.accountFinalized !== true) {
-          return false;
+        // Fallback to email matching only when no doctorId-linked request exists.
+        // If multiple requests share the same email, allow if at least one is finalized.
+        const normEmail = (doc.email || '').toLowerCase().trim();
+        if (normEmail) {
+          const emailReqs = allRequests.filter(r => r.email && r.email.toLowerCase().trim() === normEmail);
+          if (emailReqs.length > 0 && !emailReqs.some(r => r.accountFinalized === true)) {
+            return false;
+          }
         }
 
         return true;
@@ -840,7 +849,11 @@ router.post(['/finalize-account', '/finalize'], (req, res) => {
 
     // Verify request approval status & single-use activation token:
     // SECURITY: Never allow unauthenticated doctor creation without an admin-approved request + valid token.
-    const reqItem = db.findOne('praticienRequests', r => (r.email === normEmail || (id && (r.id === id || r.uuid === id))));
+    const allReqs = db.get('praticienRequests') || [];
+    const reqItem =
+      (id && allReqs.find(r => r.id === id || r.uuid === id)) ||
+      allReqs.find(r => r.email && r.email.toLowerCase().trim() === normEmail && !r.accountFinalized && r.status === 'APPROVED') ||
+      allReqs.find(r => r.email && r.email.toLowerCase().trim() === normEmail);
     if (!reqItem) {
       return res.status(403).json({
         success: false,
@@ -1080,9 +1093,10 @@ router.post(['/finalize-account', '/finalize'], (req, res) => {
       db.insert('doctors', doctor);
     }
 
-    // 3. Mark Praticien Request As Finalized
-    db.update('praticienRequests', r => (r.email === normEmail || (id && (r.id === id || r.uuid === id))), {
+    // 3. Mark Praticien Request As Finalized (linked explicitly to doctor.id)
+    db.update('praticienRequests', r => (r.id === reqItem.id || r.uuid === reqItem.uuid), {
       status: 'APPROVED',
+      doctorId: doctor.id,
       accountFinalized: true,
       offer: resolvedOffer,
       billingCycle: resolvedCycle,
