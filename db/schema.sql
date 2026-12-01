@@ -161,8 +161,15 @@ CREATE TABLE IF NOT EXISTS praticien_requests (
     fee VARCHAR(64) DEFAULT '70 TND',
     date VARCHAR(32),
     status VARCHAR(32) DEFAULT 'PENDING',
+    doctor_id VARCHAR(64),
+    account_finalized BOOLEAN DEFAULT FALSE,
+    activation_token VARCHAR(128),
     created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
 );
+
+ALTER TABLE praticien_requests ADD COLUMN IF NOT EXISTS doctor_id VARCHAR(64);
+ALTER TABLE praticien_requests ADD COLUMN IF NOT EXISTS account_finalized BOOLEAN DEFAULT FALSE;
+ALTER TABLE praticien_requests ADD COLUMN IF NOT EXISTS activation_token VARCHAR(128);
 
 CREATE TABLE IF NOT EXISTS audit_logs (
     id VARCHAR(64) PRIMARY KEY,

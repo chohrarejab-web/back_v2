@@ -540,6 +540,8 @@ class Database {
           signature: p.signature || p.signature_data || p.signatureData || null,
           signatureData: p.signature_data || p.signature || p.signatureData || null,
           avatar: p.avatar || null,
+          doctorId: p.doctor_id || p.doctorId || null,
+          activationToken: p.activation_token || p.activationToken || null,
           accountFinalized: Boolean(p.account_finalized || p.accountFinalized),
           createdAt: p.created_at
         }));
@@ -782,10 +784,10 @@ class Database {
       } else if (collection === 'praticienRequests') {
         if (action === 'insert' || action === 'update') {
           await postgres.query(
-            `INSERT INTO praticien_requests (id, uuid, name, firstname, lastname, email, phone, postal, objet, spec, specialty_id, city, delegation, address, ordre, cnam, cv_file_name, cv_file_data, signature, signature_data, avatar, fee, date, status, doctor_id, account_finalized, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27)
-             ON CONFLICT (id) DO UPDATE SET status = EXCLUDED.status, cv_file_name = EXCLUDED.cv_file_name, cv_file_data = EXCLUDED.cv_file_data, signature = EXCLUDED.signature, signature_data = EXCLUDED.signature_data, avatar = EXCLUDED.avatar, doctor_id = EXCLUDED.doctor_id, account_finalized = EXCLUDED.account_finalized;`,
-            [item.id, item.uuid || item.id, item.name, item.firstname || null, item.lastname || null, item.email, item.phone || null, item.postal || null, item.objet || null, item.spec || null, item.specialtyId || null, item.city || null, item.delegation || null, item.address || null, item.ordre || null, item.cnam === true, item.cvFileName || item.cv_file_name || null, item.cvFileData || item.cv_file_data || null, item.signature || item.signatureData || null, item.signatureData || item.signature || null, item.avatar || null, item.fee || '70 TND', item.date || null, item.status || 'PENDING', item.doctorId || null, item.accountFinalized === true, item.createdAt || new Date().toISOString()]
+            `INSERT INTO praticien_requests (id, uuid, name, firstname, lastname, email, phone, postal, objet, spec, specialty_id, city, delegation, address, ordre, cnam, cv_file_name, cv_file_data, signature, signature_data, avatar, fee, date, status, doctor_id, account_finalized, activation_token, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28)
+             ON CONFLICT (id) DO UPDATE SET status = EXCLUDED.status, cv_file_name = EXCLUDED.cv_file_name, cv_file_data = EXCLUDED.cv_file_data, signature = EXCLUDED.signature, signature_data = EXCLUDED.signature_data, avatar = EXCLUDED.avatar, doctor_id = EXCLUDED.doctor_id, account_finalized = EXCLUDED.account_finalized, activation_token = COALESCE(EXCLUDED.activation_token, praticien_requests.activation_token);`,
+            [item.id, item.uuid || item.id, item.name, item.firstname || null, item.lastname || null, item.email, item.phone || null, item.postal || null, item.objet || null, item.spec || null, item.specialtyId || null, item.city || null, item.delegation || null, item.address || null, item.ordre || null, item.cnam === true, item.cvFileName || item.cv_file_name || null, item.cvFileData || item.cv_file_data || null, item.signature || item.signatureData || null, item.signatureData || item.signature || null, item.avatar || null, item.fee || '70 TND', item.date || null, item.status || 'PENDING', item.doctorId || null, item.accountFinalized === true, item.activationToken || item.activation_token || null, item.createdAt || new Date().toISOString()]
           );
         }
       } else if (collection === 'auditLogs' && action === 'insert') {
