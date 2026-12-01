@@ -19,66 +19,73 @@ const SUBSCRIPTION_PLANS = [
     id: 'essentiel',
     name: 'Essentiel',
     nameAr: 'الأساسية (Essentiel)',
-    descriptionFr: 'Pour médecin libéral individuel souhaitant digitaliser ses RDV.',
-    descriptionAr: 'للطبيب الممارس المستقل لتنظيم مواعيده رقمياً وبأقل تكلفة.',
-    monthlyPrice: 59,
-    discountPercentage: 15,
+    descriptionFr: 'Présence officielle sur Maw3idi & confirmations de RDV par e-mail.',
+    descriptionAr: 'حضور رسمي على منصة موعدي وتأكيد المواعيد تلقائياً عبر البريد الإلكتروني.',
+    monthlyPrice: 69,
+    discountPercentage: 17,
     isRecommended: false,
+    isCustomQuote: false,
     featuresFr: [
-      'Prise de RDV en ligne 24h/7j',
-      'Rappels SMS & WhatsApp',
-      'Référencement sur la carte SahaTN'
+      'Fiche praticien vérifiée sur Maw3idi (Web & App Android)',
+      'Référencement sur la carte GPS médicale',
+      'Réservation en ligne 24h/7j & gestion des horaires',
+      'Confirmations & annulations automatiques par e-mail'
     ],
     featuresAr: [
-      'حجز المواعيد أونلاين 24/7',
-      'تذكير آلي عبر SMS والواتساب',
-      'الظهور على خريطة ودليل SahaTN'
+      'ملف طبيب معتمد على موقع وتطبيق موعدي',
+      'الظهور على الخريطة الطبية التفاعلية',
+      'حجز المواعيد أونلاين 24/7 وضبط أوقات العمل',
+      'إشعارات وتأكيدات فورية للمواعيد عبر البريد الإلكتروني'
     ]
   },
   {
     id: 'pro',
     name: 'Pro Cabinet',
     nameAr: 'المحترفة (Pro Cabinet)',
-    descriptionFr: "La solution complète : file d'attente, CNAM et ordonnancier.",
-    descriptionAr: 'الحل الشامل: قاعة انتظار ذكية، الكنام والوصفات الرقمية.',
+    descriptionFr: 'Toute la puissance Maw3idi — rentabilisé dès la 1ère consultation.',
+    descriptionAr: 'كل إمكانيات موعدي لإدارة عيادتك — يُغطي تكلفته من أول استشارة.',
     monthlyPrice: 99,
-    discountPercentage: 15,
+    discountPercentage: 17,
     isRecommended: true,
+    isCustomQuote: false,
     featuresFr: [
       'Tout dans Essentiel',
-      "File d'attente virtuelle en direct",
-      'Télétransmission & Bordereaux CNAM C1',
-      'Ordonnancier PCT & Fiches patients',
-      'Module Téléconsultation vidéo HD'
+      "Agenda intelligent, file d'attente en direct & gestion du retard",
+      'Caisse, suivi des recettes & bordereaux CNAM',
+      'Ordonnancier numérique, dossiers patients (EHR) & lettres de liaison',
+      'Application mobile Android + rappels Push & WhatsApp',
+      '1 compte Secrétaire inclus pour votre cabinet'
     ],
     featuresAr: [
       'كل ميزات الباقة الأساسية',
-      'قاعة انتظار ذكية وبث مباشر للدور',
-      'استمارات وتصاريح الكنام C1 الرقمية',
-      'وصفات طبية مشفرة وملفات المرضى',
-      'استشارات طبية بالفيديو عالية الدقة'
+      'الجدول الذكي، قاعة الانتظار المباشرة وإدارة التأخير',
+      'إدارة الصندوق، المداخيل وتصاريح الكنام (CNAM)',
+      'الوصفات الرقمية، ملفات المرضى ورسائل الإحالة للزملاء',
+      'تطبيق الهاتف للأطباء مع تذكيرات فورية وواتساب',
+      'حساب سكرتارية مجاني مدمج لعيادتك'
     ]
   },
   {
     id: 'clinique',
-    name: 'Clinique & Groupe',
-    nameAr: 'المصحات والمجمعات (Clinique)',
-    descriptionFr: 'Pour centres médicaux, polycliniques et cabinets partagés.',
-    descriptionAr: 'للمراكز الطبية والمجمعات الطبية متعددة الأطباء.',
-    monthlyPrice: 189,
-    discountPercentage: 15,
+    name: 'Clinique & Centre',
+    nameAr: 'المصحات والمراكز الطبية',
+    descriptionFr: 'Offre sur mesure pour polycliniques, centres médicaux et cabinets de groupe.',
+    descriptionAr: 'عرض مخصص للمصحات والمراكز الطبية والعيادات متعددة الأطباء.',
+    monthlyPrice: 0,
+    discountPercentage: 0,
     isRecommended: false,
+    isCustomQuote: true,
     featuresFr: [
-      'Tout dans Pro Cabinet',
-      "Jusqu'à 10 comptes praticiens & secrétaires",
-      'Tableau de bord analytique & recettes',
-      'Support technique dédié 24h/7j'
+      'Tout dans Pro Cabinet pour chaque praticien',
+      'Architecture multi-praticiens & secrétariat centralisé',
+      'Tableau de bord consolidé & statistiques globales',
+      'Accompagnement, formation & support prioritaire dédié'
     ],
     featuresAr: [
-      'كل ميزات الباقة المحترفة',
-      'حتى 10 حسابات أطباء وسكرتارية',
-      'لوحة تحكم تحليلية وإحصائيات المداخيل',
-      'دعم فني مخصص على مدار الساعة'
+      'كل ميزات باقة المحترف لكل طبيب',
+      'إدارة متعددة الأطباء مع سكرتارية مركزية موحدة',
+      'لوحة تحكم شاملة وإحصائيات مداخيل المركز',
+      'مرافقة، تدريب ودعم فني مخصص بأولوية قصوى'
     ]
   }
 ];
@@ -115,14 +122,14 @@ const ALLOWED_CYCLES = new Set(['monthly', 'annual']);
 
 function getBankInstructions() {
   return {
-    beneficiary: process.env.OFFLINE_BANK_HOLDER || 'MAW2IDI / SAHATN HEALTH TECH SARL',
+    beneficiary: process.env.OFFLINE_BANK_HOLDER || 'MAW3IDI HEALTH TECH SARL',
     bankName: process.env.OFFLINE_BANK_NAME || 'BIAT — Agence Les Berges du Lac, Tunis',
     rib: process.env.OFFLINE_BANK_RIB || '08 004 0123456789012 34',
     d17Number: process.env.OFFLINE_D17_NUMBER || '+216 50 000 000',
     posteAccount: process.env.OFFLINE_POSTE_CCP || 'CCP 17 000 0001234567 89',
     officeAddress: process.env.OFFLINE_OFFICE_ADDRESS || 'Les Berges du Lac 2, 1053 Tunis, Tunisie',
     supportPhone: process.env.OFFLINE_SUPPORT_PHONE || '+216 71 000 000',
-    supportEmail: process.env.OFFLINE_SUPPORT_EMAIL || 'facturation@maw2idi.tn'
+    supportEmail: process.env.OFFLINE_SUPPORT_EMAIL || 'contact@maw3edi.com'
   };
 }
 
