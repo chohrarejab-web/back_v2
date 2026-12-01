@@ -213,7 +213,18 @@ class EmailService {
    * Resolve active email transport strategy from environment variables
    */
   static getTransporter() {
-    // Strategy 1: Free Personal Gmail SMTP (App Password)
+    // Strategy 1: Resend HTTP API (Port 443 — works reliably on Railway/cloud where SMTP ports are blocked)
+    const resendKey = process.env.RESEND_API_KEY?.trim();
+    if (resendKey) {
+      return {
+        provider: 'RESEND_API',
+        label: 'Resend HTTP API',
+        from: process.env.RESEND_FROM || 'Maw3idi <onboarding@resend.dev>',
+        apiKey: resendKey
+      };
+    }
+
+    // Strategy 2: Free Personal Gmail SMTP (App Password — local dev or SMTP-enabled hosts)
     const gmailUser = process.env.GMAIL_USER?.trim();
     const gmailPass = process.env.GMAIL_APP_PASSWORD?.replace(/\s+/g, '');
 
@@ -221,7 +232,7 @@ class EmailService {
       return {
         provider: 'GMAIL_SMTP',
         label: 'Google Gmail SMTP (App Password)',
-        from: `"Maw2idi · SahaTN" <${gmailUser}>`,
+        from: `"Maw3idi" <${gmailUser}>`,
         transporter: nodemailer.createTransport({
           service: 'gmail',
           auth: {
@@ -232,7 +243,7 @@ class EmailService {
       };
     }
 
-    // Strategy 2: Generic SMTP (Brevo / Sendinblue, Mailtrap, MailerSend)
+    // Strategy 3: Generic SMTP (Brevo / Sendinblue, Mailtrap, MailerSend)
     const smtpHost = process.env.SMTP_HOST?.trim();
     const smtpUser = process.env.SMTP_USER?.trim();
     const smtpPass = process.env.SMTP_PASS?.trim();
@@ -240,7 +251,7 @@ class EmailService {
     if (smtpHost && smtpUser && smtpPass) {
       const port = parseInt(process.env.SMTP_PORT) || 587;
       const secure = port === 465;
-      const from = process.env.SMTP_FROM || `"Maw2idi · SahaTN" <${smtpUser}>`;
+      const from = process.env.SMTP_FROM || `"Maw3idi" <${smtpUser}>`;
 
       return {
         provider: 'CUSTOM_SMTP',
@@ -258,22 +269,11 @@ class EmailService {
       };
     }
 
-    // Strategy 3: Resend Developer API
-    const resendKey = process.env.RESEND_API_KEY?.trim();
-    if (resendKey) {
-      return {
-        provider: 'RESEND_API',
-        label: 'Resend Developer API',
-        from: process.env.RESEND_FROM || 'Maw2idi · SahaTN <onboarding@resend.dev>',
-        apiKey: resendKey
-      };
-    }
-
     // Strategy 4: Local Database Archive (Dev / Staging Safe Fallback)
     return {
       provider: 'SIMULATED_ARCHIVE',
       label: 'Mode Archive & Simulation Locale (Bdd)',
-      from: '"Maw2idi · SahaTN" <contact@sahatn.tn>'
+      from: '"Maw3idi" <contact@maw3edi.com>'
     };
   }
 
