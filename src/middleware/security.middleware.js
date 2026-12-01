@@ -522,6 +522,7 @@ const corsOptions = {
       /^https:\/\/[a-z0-9-]+\.maw3edi\.com$/,
       /^https:\/\/[a-z0-9-]+\.netlify\.app$/,
       /^https:\/\/([a-z0-9-]+\.)*pages\.dev$/,
+      /^https:\/\/([a-z0-9-]+\.)*workers\.dev$/,
       /^capacitor:\/\/localhost$/,
       /^ionic:\/\/localhost$/,
       /^https?:\/\/localhost(:\d+)?$/
