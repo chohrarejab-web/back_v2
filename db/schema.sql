@@ -71,11 +71,12 @@ CREATE TABLE IF NOT EXISTS appointments (
 
 ALTER TABLE appointments ADD COLUMN IF NOT EXISTS date_iso VARCHAR(16);
 
+DROP INDEX IF EXISTS uniq_appointments_active_slot;
 CREATE UNIQUE INDEX IF NOT EXISTS uniq_appointments_active_slot
     ON appointments (doctor_id, date_iso, time)
     WHERE date_iso IS NOT NULL
       AND date_iso <> ''
-      AND UPPER(COALESCE(status, 'CONFIRMED')) NOT IN ('CANCELLED', 'ANNULE');
+      AND UPPER(COALESCE(status, 'CONFIRMED')) NOT IN ('CANCELLED', 'ANNULE', 'EN_ATTENTE');
 
 CREATE TABLE IF NOT EXISTS queue (
     id VARCHAR(64) PRIMARY KEY,
