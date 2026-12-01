@@ -513,6 +513,7 @@ class Database {
           return {
             ...a,
             ...(billing && typeof billing === 'object' ? {
+              baseFee: billing.baseFee,
               total: billing.total,
               partPatient: billing.partPatient,
               partCnam: billing.partCnam,
@@ -524,6 +525,9 @@ class Database {
               paymentStatus: billing.paymentStatus,
               statut: billing.statut,
               paid: billing.paid,
+              validatedBy: billing.validatedBy,
+              validatedRole: billing.validatedRole,
+              completedAt: billing.completedAt,
               notes: billing.notes || a.notes
             } : {}),
             billingDetails: billing,

@@ -1122,8 +1122,8 @@ router.patch('/:id', verifyToken, (req, res) => {
     const updates = {};
     const allowed = [
       'status', 'notes', 'total', 'fee', 'statut', 'completedAt', 'paid', 'paymentStatus',
-      'callTime', 'calledAt', 'billingDetails', 'partPatient', 'partCnam', 'mode', 'cnam',
-      'acte', 'extraActs', 'isFreeControl', 'motif'
+      'callTime', 'calledAt', 'billingDetails', 'baseFee', 'partPatient', 'partCnam', 'mode', 'cnam',
+      'acte', 'extraActs', 'isFreeControl', 'motif', 'validatedBy'
     ];
     allowed.forEach(k => {
       if (req.body[k] !== undefined) updates[k] = req.body[k];
@@ -1158,6 +1158,7 @@ router.patch('/:id', verifyToken, (req, res) => {
       const existingBilling = (updates.billingDetails && typeof updates.billingDetails === 'object') ? updates.billingDetails : {};
       updates.billingDetails = {
         ...existingBilling,
+        baseFee: updates.baseFee !== undefined ? Number(updates.baseFee) : existingBilling.baseFee,
         total: updates.total !== undefined ? updates.total : existingBilling.total,
         partPatient: updates.partPatient !== undefined ? Number(updates.partPatient) : existingBilling.partPatient,
         partCnam: updates.partCnam !== undefined ? Number(updates.partCnam) : existingBilling.partCnam,
@@ -1170,6 +1171,8 @@ router.patch('/:id', verifyToken, (req, res) => {
         statut: updates.statut,
         paid: updates.paid,
         notes: updates.notes || existingBilling.notes || '',
+        validatedBy: updates.validatedBy || existingBilling.validatedBy || req.user?.name || '',
+        validatedRole: req.user?.role || existingBilling.validatedRole || 'DOCTOR',
         completedAt: updates.completedAt
       };
     }
