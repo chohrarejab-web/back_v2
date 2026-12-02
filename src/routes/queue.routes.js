@@ -126,8 +126,11 @@ router.get('/', optionalToken, (req, res) => {
   }
 
   const callerRole = (req.user?.role || '').toUpperCase();
-  const isStaff = ['DOCTOR', 'PRATICIEN', 'SECRETAIRE', 'SECRETARY', 'ADMIN', 'SUPER_ADMIN'].includes(callerRole);
-  const safeQueue = isStaff ? queue : queue.map(item => ({
+  const isAdmin = callerRole === 'ADMIN' || callerRole === 'SUPER_ADMIN';
+  const isDoctorStaff = ['DOCTOR', 'PRATICIEN', 'SECRETAIRE', 'SECRETARY'].includes(callerRole);
+  // Strict tenant isolation: only unmask patient PII if caller is ADMIN or staff of THIS exact doctorId
+  const isOwnCabinetStaff = isAdmin || (isDoctorStaff && req.user?.doctorId && (!doctorId || String(req.user.doctorId) === String(doctorId)));
+  const safeQueue = isOwnCabinetStaff ? queue : queue.map(item => ({
     ...item,
     patient: maskName(item.patient || item.patientName),
     patientName: maskName(item.patientName || item.patient),
@@ -152,7 +155,12 @@ router.get('/', optionalToken, (req, res) => {
 router.post('/delay', verifyToken, requireRole('DOCTOR', 'PRATICIEN', 'SECRETAIRE', 'SECRETARY', 'ADMIN', 'SUPER_ADMIN'), validateBody({ minutes: { type: 'number', min: 0, max: 300 } }), (req, res) => {
   const minutes = (req.body.minutes !== undefined) ? req.body.minutes : ((req.body.delayMinutes !== undefined) ? req.body.delayMinutes : 0);
   const val = parseInt(minutes, 10) || 0;
-  const doctorId = req.body.doctorId || 'doc-1';
+  const callerRole = (req.user?.role || '').toUpperCase();
+  const isAdmin = callerRole === 'ADMIN' || callerRole === 'SUPER_ADMIN';
+  if (!isAdmin && req.body.doctorId && req.user?.doctorId && String(req.body.doctorId) !== String(req.user.doctorId)) {
+    return res.status(403).json({ success: false, error: 'TENANT_ACCESS_DENIED', message: 'Accès interdit : vous ne pouvez modifier que le retard de votre propre cabinet.' });
+  }
+  const doctorId = isAdmin ? (req.body.doctorId || 'doc-1') : (req.user?.doctorId || req.body.doctorId || 'doc-1');
   const nowIso = new Date().toISOString();
 
   if (!db.data.doctorDelays) db.data.doctorDelays = {};

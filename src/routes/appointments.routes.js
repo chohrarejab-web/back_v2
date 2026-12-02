@@ -298,12 +298,22 @@ router.get('/', verifyToken, (req, res) => {
   const isDoctorStaff = role === 'DOCTOR' || role === 'PRATICIEN' || role === 'SECRETAIRE' || role === 'SECRETARY';
   let list = db.get('appointments');
 
-  // Strict row-level isolation by caller role
+  // Strict row-level isolation by caller role (IDOR protection: never let a doctor read another cabinet)
   if (!isAdmin) {
     if (isDoctorStaff) {
-      const targetDocId = doctorId || req.user.doctorId;
+      const ownDocId = req.user.doctorId;
+      if (doctorId && ownDocId && String(doctorId) !== String(ownDocId)) {
+        return res.status(403).json({
+          success: false,
+          error: 'TENANT_ACCESS_DENIED',
+          message: 'Accès interdit : vous ne pouvez consulter que les rendez-vous de votre propre cabinet.'
+        });
+      }
+      const targetDocId = ownDocId || doctorId;
       if (targetDocId) {
         list = list.filter(a => a.doctorId === targetDocId || a.doctor_id === targetDocId || (targetDocId === 'doc-1' && !a.doctorId && !a.doctor_id));
+      } else {
+        list = [];
       }
     } else {
       // Patient can ONLY see their own appointments
