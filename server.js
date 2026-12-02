@@ -40,6 +40,7 @@ process.on('unhandledRejection', (reason, promise) => {
 
 const http = require('http');
 const express = require('express');
+const compression = require('compression');
 const cors = require('cors');
 const fs = require('fs');
 const path = require('path');
@@ -78,6 +79,7 @@ const app = express();
 
 app.set('trust proxy', 1);
 app.disable('x-powered-by');
+app.use(compression({ threshold: 1024 }));
 
 // 0. Block direct requests to hidden dotfiles (/.env, /.git) and backend source/upload internals
 app.use((req, res, next) => {

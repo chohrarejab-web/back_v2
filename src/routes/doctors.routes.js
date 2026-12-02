@@ -17,6 +17,43 @@ function safePersistAsset(value, category) {
 
 const router = express.Router();
 
+// Short-TTL in-memory response cache for public GET /api/doctors (cleared on doctor writes)
+const DOCTORS_CACHE_TTL_MS = 15000;
+const doctorsListCache = new Map();
+
+function invalidateDoctorsCache() {
+  doctorsListCache.clear();
+}
+
+// Automatically clear cached public directory on any write mutation to /api/doctors
+router.use((req, res, next) => {
+  if (req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS') {
+    res.on('finish', invalidateDoctorsCache);
+  }
+  next();
+});
+
+function getRequestOrigin(req) {
+  const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
+  const host = req.get('host');
+  return host ? `${proto}://${host}` : '';
+}
+
+function toPublicDoctorSummary(doc, origin) {
+  const {
+    cvFileData, cv_file_data,
+    signature, signatureData, signature_data,
+    passwordHash, password_hash,
+    ...rest
+  } = doc;
+
+  // Offload inline base64 data-URI avatars to cached /api/doctors/:id/avatar endpoint
+  if (typeof rest.avatar === 'string' && rest.avatar.startsWith('data:image/') && origin) {
+    rest.avatar = `${origin}/api/doctors/${encodeURIComponent(doc.id)}/avatar`;
+  }
+  return rest;
+}
+
 // Multilingual Symptom Taxonomy Mapping (Tunisian Derja + French)
 const SYMPTOM_MAP = {
   '9alb': 'cardio',
@@ -58,10 +95,22 @@ function resolveSpecialtyFromQuery(keyword = '') {
 router.get('/', (req, res) => {
   try {
     const { specialty, city, keyword, cnam, telehealth, includeUnfinalized } = req.query;
+    const isPublicQuery = includeUnfinalized !== 'true';
+    const cacheKey = isPublicQuery ? req.originalUrl : null;
+
+    if (cacheKey) {
+      const cached = doctorsListCache.get(cacheKey);
+      if (cached && cached.expiresAt > Date.now()) {
+        res.set('Cache-Control', 'public, max-age=15, stale-while-revalidate=30');
+        res.set('X-Cache', 'HIT');
+        return res.json(cached.payload);
+      }
+    }
+
     let doctors = db.get('doctors');
 
     // Public directory & search bar: Exclude unfinalized / unactivated practitioner accounts
-    if (includeUnfinalized !== 'true') {
+    if (isPublicQuery) {
       const allRequests = db.get('praticienRequests') || [];
       doctors = doctors.filter(doc => {
         // If explicitly flagged as unfinalized or inactive, exclude from public results
@@ -122,15 +171,53 @@ router.get('/', (req, res) => {
       doctors = doctors.filter(doc => matchDoctor(doc, keyword));
     }
 
-    res.json({
+    const origin = getRequestOrigin(req);
+    const serialized = isPublicQuery
+      ? doctors.map(doc => toPublicDoctorSummary(doc, origin))
+      : doctors;
+
+    const payload = {
       success: true,
-      count: doctors.length,
+      count: serialized.length,
       inferredSpecialty: inferredSpec,
-      data: doctors
-    });
+      data: serialized
+    };
+
+    if (cacheKey) {
+      if (doctorsListCache.size >= 100) {
+        doctorsListCache.clear();
+      }
+      doctorsListCache.set(cacheKey, {
+        expiresAt: Date.now() + DOCTORS_CACHE_TTL_MS,
+        payload
+      });
+      res.set('Cache-Control', 'public, max-age=15, stale-while-revalidate=30');
+      res.set('X-Cache', 'MISS');
+    }
+
+    res.json(payload);
   } catch (err) {
     res.status(500).json({ success: false, message: 'Erreur recherche médecins: ' + err.message });
   }
+});
+
+// GET /api/doctors/:id/avatar - Serve doctor avatar image with browser caching (keeps /api/doctors lightweight)
+router.get('/:id/avatar', (req, res) => {
+  const targetId = req.params.id;
+  const doc = db.findOne('doctors', d => d.id === targetId || d.uuid === targetId);
+  if (!doc || !doc.avatar) {
+    return res.status(404).end();
+  }
+  if (typeof doc.avatar === 'string' && doc.avatar.startsWith('data:image/')) {
+    const match = doc.avatar.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
+    if (!match) return res.status(404).end();
+    const mime = match[1];
+    const buf = Buffer.from(match[2], 'base64');
+    res.set('Content-Type', mime);
+    res.set('Cache-Control', 'public, max-age=86400');
+    return res.send(buf);
+  }
+  return res.redirect(302, doc.avatar);
 });
 
 // GET /api/doctors/request-status - Check if doctor registration request is APPROVED, PENDING, or REJECTED
