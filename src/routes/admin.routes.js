@@ -1237,14 +1237,14 @@ router.get('/security/backup-encrypted', (req, res) => {
   }
 });
 
-// GET /api/admin/database/postgres-status
-router.get('/database/postgres-status', async (req, res) => {
+// GET /api/admin/database/mysql-status (with legacy postgres-status alias)
+async function handleDbStatus(req, res) {
   try {
-    const status = db.getPostgresStatus();
+    const status = db.getMysqlStatus();
     let stats = {};
     if (status.connected) {
       try {
-        const counts = await db.pgQuery(`
+        const counts = await db.mysqlQuery(`
           SELECT
             (SELECT COUNT(*) FROM users) AS users,
             (SELECT COUNT(*) FROM doctors) AS doctors,
@@ -1257,15 +1257,18 @@ router.get('/database/postgres-status', async (req, res) => {
     }
     res.json({
       success: true,
-      postgres: status,
+      mysql: status,
+      postgres: status, // Legacy compatibility alias
       counts: stats,
       schemaFile: 'db/schema.sql',
-      dumpFile: 'db/sahatn_postgres_dump.sql'
+      dumpFile: 'db/sahatn_mysql_dump.sql'
     });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
   }
-});
+}
+router.get('/database/mysql-status', handleDbStatus);
+router.get('/database/postgres-status', handleDbStatus);
 
 // POST /api/admin/sql - Interactive SQL Console Execution
 router.post('/sql', async (req, res) => {
@@ -1284,25 +1287,25 @@ router.post('/sql', async (req, res) => {
 
     const start = Date.now();
 
-    // If PostgreSQL is connected, execute real query
-    if (db.isPostgresConnected()) {
+    // If MySQL is connected, execute real query
+    if (db.isMysqlConnected()) {
       try {
-        const result = await db.pgQuery(sqlQuery);
+        const result = await db.mysqlQuery(sqlQuery);
         const duration = Date.now() - start;
         return res.json({
           success: true,
-          engine: 'PostgreSQL Server',
+          engine: 'MySQL Server',
           command: result.command,
           rowCount: result.rowCount,
-          columns: result.fields ? result.fields.map(f => f.name) : (result.rows.length ? Object.keys(result.rows[0]) : []),
+          columns: result.fields && result.fields.length ? result.fields.map(f => f.name) : (result.rows.length ? Object.keys(result.rows[0]) : []),
           rows: result.rows,
           executionTimeMs: duration
         });
-      } catch (pgErr) {
+      } catch (sqlErr) {
         return res.status(400).json({
           success: false,
-          engine: 'PostgreSQL Server',
-          error: pgErr.message
+          engine: 'MySQL Server',
+          error: sqlErr.message
         });
       }
     }
@@ -1333,58 +1336,60 @@ router.post('/sql', async (req, res) => {
 
     res.json({
       success: true,
-      engine: 'PostgreSQL Adapter (Local Relational Engine)',
+      engine: 'MySQL Adapter (Local Relational Engine)',
       command: 'SELECT',
       rowCount: rows.length,
       columns,
       rows,
       executionTimeMs: duration,
-      note: 'Pour exécuter directement sur un serveur PostgreSQL distant ou local, définissez DATABASE_URL dans votre fichier .env.'
+      note: 'Pour exécuter directement sur un serveur MySQL distant ou local, configurez MYSQL_HOST / MYSQL_DATABASE dans votre fichier .env.'
     });
   } catch (err) {
     res.status(500).json({ success: false, message: 'Erreur SQL: ' + err.message });
   }
 });
 
-// GET /api/admin/database/postgres-dump - Download SQL dump
-router.get('/database/postgres-dump', (req, res) => {
-  const dumpPath = path.join(__dirname, '..', '..', 'db', 'sahatn_postgres_dump.sql');
+// GET /api/admin/database/mysql-dump - Download SQL dump (with legacy alias)
+function handleDbDump(req, res) {
+  const dumpPath = path.join(__dirname, '..', '..', 'db', 'sahatn_mysql_dump.sql');
   if (!fs.existsSync(dumpPath)) {
-    const { generateDump } = require('../../scripts/dump_postgres');
+    const { generateDump } = require('../../scripts/dump_mysql');
     generateDump();
   }
-  res.download(dumpPath, `sahatn_postgres_dump_${Date.now()}.sql`, (err) => {
+  res.download(dumpPath, `sahatn_mysql_dump_${Date.now()}.sql`, (err) => {
     if (err && !res.headersSent) {
       res.status(500).json({ success: false, message: 'Erreur téléchargement: ' + err.message });
     }
   });
-});
+}
+router.get('/database/mysql-dump', handleDbDump);
+router.get('/database/postgres-dump', handleDbDump);
 
-// POST /api/admin/database/postgres-sync - Force 2-way sync with PostgreSQL
-router.post('/database/postgres-sync', async (req, res) => {
+// POST /api/admin/database/mysql-sync - Force 2-way sync with MySQL (with legacy alias)
+async function handleDbSync(req, res) {
   try {
-    const isConn = db.isPostgresConnected();
+    const isConn = db.isMysqlConnected();
     if (!isConn) {
       return res.status(503).json({
         success: false,
-        message: 'PostgreSQL n\'est pas connecté. Veuillez configurer DATABASE_URL dans votre fichier .env pour activer la synchronisation serveur.'
+        message: 'MySQL n\'est pas connecté. Veuillez configurer MYSQL_HOST / MYSQL_DATABASE dans votre fichier .env pour activer la synchronisation serveur.'
       });
     }
 
     const { direction = 'both' } = req.body;
 
     if (direction === 'push' || direction === 'both') {
-      const { migrate } = require('../../scripts/migrate_to_postgres');
+      const { migrate } = require('../../scripts/migrate_to_mysql');
       await migrate();
     }
 
     if (direction === 'pull' || direction === 'both') {
-      await db.loadFromPostgres();
+      await db.loadFromMysql();
     }
 
     res.json({
       success: true,
-      message: 'Base de données synchronisée avec succès avec PostgreSQL !',
+      message: 'Base de données synchronisée avec succès avec MySQL !',
       syncedDoctors: db.get('doctors').length,
       syncedUsers: db.get('users').length,
       timestamp: new Date().toISOString()
@@ -1392,7 +1397,9 @@ router.post('/database/postgres-sync', async (req, res) => {
   } catch (err) {
     res.status(500).json({ success: false, message: 'Erreur synchronisation: ' + err.message });
   }
-});
+}
+router.post('/database/mysql-sync', handleDbSync);
+router.post('/database/postgres-sync', handleDbSync);
 
 module.exports = router;
 

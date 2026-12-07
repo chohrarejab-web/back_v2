@@ -1,0 +1,184 @@
+/**
+ * SahaTN / Maw2idi — MySQL / MariaDB Database Client & Connection Pool
+ * Enterprise Relational Storage Engine for Tunisian Healthcare System
+ */
+
+const mysql = require('mysql2/promise');
+const fs = require('fs');
+const path = require('path');
+
+function getMysqlUrl() {
+  const candidate = process.env.MYSQL_URL || process.env.DATABASE_URL || '';
+  if (candidate && /^mysql2?:\/\//i.test(candidate.trim())) {
+    return candidate.trim();
+  }
+  return null;
+}
+
+const connectionUrl = getMysqlUrl();
+
+function buildPoolConfig(extra = {}) {
+  const useSsl = process.env.MYSQL_SSL === 'true';
+  if (connectionUrl) {
+    return {
+      uri: connectionUrl,
+      waitForConnections: true,
+      connectionLimit: parseInt(process.env.MYSQL_CONNECTION_LIMIT || '50', 10),
+      queueLimit: 0,
+      connectTimeout: 15000,
+      charset: 'utf8mb4',
+      ...(useSsl ? { ssl: { rejectUnauthorized: false } } : {}),
+      ...extra
+    };
+  }
+  return {
+    host: process.env.MYSQL_HOST || 'localhost',
+    port: parseInt(process.env.MYSQL_PORT || '3306', 10),
+    database: process.env.MYSQL_DATABASE || 'sahatn',
+    user: process.env.MYSQL_USER || 'root',
+    password: process.env.MYSQL_PASSWORD !== undefined ? process.env.MYSQL_PASSWORD : '',
+    waitForConnections: true,
+    connectionLimit: parseInt(process.env.MYSQL_CONNECTION_LIMIT || '50', 10),
+    queueLimit: 0,
+    connectTimeout: 15000,
+    charset: 'utf8mb4',
+    ...(useSsl ? { ssl: { rejectUnauthorized: false } } : {}),
+    ...extra
+  };
+}
+
+const poolConfig = buildPoolConfig({ multipleStatements: false });
+
+let pool = null;
+let isConnected = false;
+let lastError = null;
+
+try {
+  pool = connectionUrl
+    ? mysql.createPool(connectionUrl)
+    : mysql.createPool(poolConfig);
+} catch (e) {
+  lastError = e.message;
+  console.warn('[MySQL] Could not create connection pool:', e.message);
+}
+
+/**
+ * Convert ISO strings / Date / timestamps to JS Date (accepted natively by mysql2) or null
+ */
+function toMySqlDate(value) {
+  if (value === null || value === undefined || value === '') return null;
+  if (value instanceof Date) {
+    return Number.isNaN(value.getTime()) ? null : value;
+  }
+  const d = new Date(value);
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+
+/**
+ * Safely parse JSON columns (MariaDB returns JSON as string; MySQL 8 may return object)
+ */
+function parseJsonSafe(value, fallback = null) {
+  if (value === null || value === undefined) return fallback;
+  if (typeof value === 'object') return value;
+  if (typeof value === 'string') {
+    try {
+      return JSON.parse(value);
+    } catch {
+      return fallback;
+    }
+  }
+  return fallback;
+}
+
+/**
+ * Execute parameterized query on MySQL / MariaDB
+ * Returns normalized { rows, fields, rowCount, command }
+ */
+async function query(text, params = []) {
+  if (!pool) {
+    throw new Error('MySQL pool is not initialized');
+  }
+  const start = Date.now();
+  try {
+    const [result, fields] = await pool.query(text, params);
+    const duration = Date.now() - start;
+    const isRowArray = Array.isArray(result);
+    const rows = isRowArray ? result : [];
+    const rowCount = isRowArray ? result.length : (result?.affectedRows ?? 0);
+    const command = (String(text).trim().split(/\s+/)[0] || 'QUERY').toUpperCase();
+
+    if (process.env.DEBUG_SQL === 'true') {
+      console.log('[MySQL] Executed query', { text, duration, rows: rowCount });
+    }
+    return { rows, fields: fields || [], rowCount, command };
+  } catch (err) {
+    console.error('[MySQL Query Error]', { text, error: err.message });
+    throw err;
+  }
+}
+
+/**
+ * Test MySQL connectivity
+ */
+async function testConnection() {
+  if (!pool) return { ok: false, error: 'Pool uninitialized' };
+  try {
+    const res = await query('SELECT NOW() AS now, DATABASE() AS db, VERSION() AS version;');
+    isConnected = true;
+    lastError = null;
+    return {
+      ok: true,
+      timestamp: res.rows[0].now,
+      database: res.rows[0].db,
+      version: res.rows[0].version
+    };
+  } catch (err) {
+    isConnected = false;
+    lastError = err.message;
+    return { ok: false, error: err.message };
+  }
+}
+
+/**
+ * Initialize MySQL Schema from db/schema.sql using a dedicated multi-statement connection
+ */
+async function initSchema() {
+  const schemaPath = path.join(__dirname, '..', '..', 'db', 'schema.sql');
+  if (!fs.existsSync(schemaPath)) {
+    throw new Error(`Schema file not found at: ${schemaPath}`);
+  }
+  const sql = fs.readFileSync(schemaPath, 'utf8');
+  console.log('🔄 [MySQL] Applying schema from db/schema.sql...');
+
+  const connConfig = connectionUrl
+    ? `${connectionUrl}${connectionUrl.includes('?') ? '&' : '?'}multipleStatements=true`
+    : buildPoolConfig({ multipleStatements: true });
+
+  const conn = await mysql.createConnection(connConfig);
+  try {
+    await conn.query(sql);
+  } finally {
+    await conn.end();
+  }
+  console.log('✅ [MySQL] Schema applied successfully.');
+  return true;
+}
+
+module.exports = {
+  pool,
+  query,
+  testConnection,
+  initSchema,
+  toMySqlDate,
+  parseJsonSafe,
+  isMysqlConnected: () => isConnected,
+  isPostgresConnected: () => isConnected, // Legacy compatibility alias
+  getLastError: () => lastError,
+  getConfigSummary: () => ({
+    host: connectionUrl ? 'connectionUrl' : (poolConfig.host || 'localhost'),
+    port: connectionUrl ? 3306 : (poolConfig.port || 3306),
+    database: connectionUrl ? 'from_url' : (poolConfig.database || 'sahatn'),
+    user: connectionUrl ? 'from_url' : (poolConfig.user || 'root'),
+    hasUrl: Boolean(connectionUrl)
+  })
+};

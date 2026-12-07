@@ -1,66 +1,42 @@
 /**
- * Setup and Seed PostgreSQL Database for SahaTN
+ * SahaTN / Maw2idi — MySQL Database Bootstrapper
+ * Creates database if missing, applies db/schema.sql, and runs data migration.
  */
-const { Client } = require('pg');
-const fs = require('fs');
 const path = require('path');
+require('dotenv').config({ path: path.join(__dirname, '..', '..', '.env') });
+const mysql = require('mysql2/promise');
+const mysqlDb = require('../src/config/mysql');
 
-async function main() {
-  console.log('🐘 Initializing PostgreSQL for SahaTN...');
+async function init() {
+  const host = process.env.MYSQL_HOST || 'localhost';
+  const port = parseInt(process.env.MYSQL_PORT || '3306', 10);
+  const user = process.env.MYSQL_USER || 'root';
+  const password = process.env.MYSQL_PASSWORD !== undefined ? process.env.MYSQL_PASSWORD : '';
+  const database = process.env.MYSQL_DATABASE || 'sahatn';
 
-  // 1. Connect to postgres system db to check/create 'sahatn'
-  const sysClient = new Client({
-    host: 'localhost',
-    port: 5432,
-    user: 'postgres',
-    password: 'postgres',
-    database: 'postgres'
-  });
+  console.log(`🐬 [Init MySQL] Connecting to ${user}@${host}:${port}...`);
 
-  await sysClient.connect();
-  const dbCheck = await sysClient.query("SELECT 1 FROM pg_database WHERE datname = 'sahatn'");
-  if (dbCheck.rows.length === 0) {
-    console.log('📦 Database "sahatn" not found. Creating database "sahatn"...');
-    await sysClient.query('CREATE DATABASE sahatn');
-    console.log('✅ Database "sahatn" created successfully!');
-  } else {
-    console.log('ℹ️  Database "sahatn" already exists.');
-  }
-  await sysClient.end();
-
-  // 2. Connect to 'sahatn' database and apply schema
-  const dbClient = new Client({
-    host: 'localhost',
-    port: 5432,
-    user: 'postgres',
-    password: 'postgres',
-    database: 'sahatn'
-  });
-
-  await dbClient.connect();
-  console.log('🔗 Connected to "sahatn" database.');
-
-  const schemaPath = path.join(__dirname, '..', 'db', 'schema.sql');
-  if (fs.existsSync(schemaPath)) {
-    console.log('📜 Applying schema from server/db/schema.sql...');
-    const schemaSql = fs.readFileSync(schemaPath, 'utf8');
-    await dbClient.query(schemaSql);
-    console.log('✅ Schema applied successfully!');
-  } else {
-    console.error('❌ Schema file missing:', schemaPath);
+  const conn = await mysql.createConnection({ host, port, user, password });
+  try {
+    await conn.query(`CREATE DATABASE IF NOT EXISTS \`${database}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;`);
+    console.log(`✅ [Init MySQL] Database "${database}" ready.`);
+  } finally {
+    await conn.end();
   }
 
-  await dbClient.end();
+  await mysqlDb.initSchema();
 
-  // 3. Migrate seed data from database.json
-  const { migrate } = require('./migrate_to_postgres');
-  console.log('🚚 Migrating data from JSON to PostgreSQL...');
+  const { migrate } = require('./migrate_to_mysql');
   await migrate();
-
-  console.log('\n🎉 ALL DONE! PostgreSQL is fully set up and seeded!');
+  console.log('🎉 [Init MySQL] Initialization complete!');
+  process.exit(0);
 }
 
-main().catch(err => {
-  console.error('❌ Error initializing PostgreSQL:', err);
-  process.exit(1);
-});
+if (require.main === module) {
+  init().catch(err => {
+    console.error('❌ [Init MySQL] Failed:', err.message);
+    process.exit(1);
+  });
+}
+
+module.exports = { init };

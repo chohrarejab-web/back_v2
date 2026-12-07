@@ -1,9 +1,10 @@
 const fs = require('fs');
 const path = require('path');
 const bcrypt = require('bcryptjs');
-const postgres = require('./postgres');
+const mysqlDb = require('./mysql');
+const { toMySqlDate, parseJsonSafe } = mysqlDb;
 
-const DB_FILE = path.join(__dirname, '..', '..', 'data', 'database.json');
+const DB_FILE = fs.existsSync(path.join(__dirname, '..', '..', '..', 'data', 'database.json')) ? path.join(__dirname, '..', '..', '..', 'data', 'database.json') : path.join(__dirname, '..', '..', 'data', 'database.json');
 
 // Helper to safely load JSON
 function loadJson(filePath, fallback = null) {
@@ -426,7 +427,7 @@ function getSeedData() {
         category: 'system',
         icon: '💾',
         title: 'Sauvegarde Automatique Réussie',
-        message: 'Dump BDD PostgreSQL (2.4 MB) généré et synchronisé avec succès.',
+        message: 'Dump BDD MySQL (2.4 MB) généré et synchronisé avec succès.',
         timestamp: 'Il y a 50 min',
         timeMs: Date.now() - 3000000,
         read: true,
@@ -439,43 +440,48 @@ function getSeedData() {
 class Database {
   constructor() {
     this.data = null;
-    this.postgres = postgres;
+    this.mysql = mysqlDb;
+    this.postgres = mysqlDb; // Legacy compatibility alias
     this.init();
-    this.initPostgres();
+    this.initMysql();
   }
 
-  async initPostgres() {
+  async initMysql() {
     try {
-      const conn = await postgres.testConnection();
+      const conn = await mysqlDb.testConnection();
       if (conn.ok) {
-        console.log(`🐘 [PostgreSQL] Connected to "${conn.database}" at ${conn.timestamp}`);
+        console.log(`🐬 [MySQL] Connected to "${conn.database}" (${conn.version}) at ${conn.timestamp}`);
         try {
-          await postgres.initSchema();
-          await this.loadFromPostgres();
+          await mysqlDb.initSchema();
+          await this.loadFromMysql();
           const { migrateDatabaseImagesToAvif } = require('../utils/avifMigration');
-          await migrateDatabaseImagesToAvif(this, postgres);
+          await migrateDatabaseImagesToAvif(this, mysqlDb);
         } catch (e) {
-          console.warn('[PostgreSQL] Schema/hydration note:', e.message);
+          console.warn('[MySQL] Schema/hydration note:', e.message);
         }
       } else {
-        if (process.env.NODE_ENV === 'production' && process.env.USE_POSTGRES === 'true') {
-          console.error(`🚨 [CRITICAL DB] PostgreSQL connection failed in PRODUCTION (${conn.error}). Running on local JSON fallback is unsafe for multi-instance production deployments!`);
+        if (process.env.NODE_ENV === 'production' && (process.env.USE_MYSQL === 'true' || process.env.USE_POSTGRES === 'true')) {
+          console.error(`🚨 [CRITICAL DB] MySQL connection failed in PRODUCTION (${conn.error}). Running on local JSON fallback is unsafe for multi-instance production deployments!`);
         } else {
-          console.log(`ℹ️  [DB] PostgreSQL not connected (${conn.error}). Using relational JSON persistence (data/database.json).`);
+          console.log(`ℹ️  [DB] MySQL not connected (${conn.error}). Using relational JSON persistence (data/database.json).`);
         }
       }
     } catch (e) {
-      console.log(`ℹ️  [DB] PostgreSQL connection check: ${e.message}`);
+      console.log(`ℹ️  [DB] MySQL connection check: ${e.message}`);
     }
   }
 
-  async loadFromPostgres() {
-    if (!postgres.isPostgresConnected()) return false;
+  async loadFromMysql() {
+    if (!mysqlDb.isMysqlConnected()) return false;
+    const toIso = (val) => (val instanceof Date ? val.toISOString() : val || null);
     try {
-      const dRes = await postgres.query('SELECT * FROM doctors;');
+      const dRes = await mysqlDb.query('SELECT * FROM doctors;');
       if (dRes.rows && dRes.rows.length) {
         this.data.doctors = dRes.rows.map(d => ({
           ...d,
+          cnam: Boolean(d.cnam),
+          telehealth: Boolean(d.telehealth),
+          rating: d.rating !== null && d.rating !== undefined ? Number(d.rating) : 5.0,
           cvFileName: d.cv_file_name || d.cvFileName || null,
           cvFileData: d.cv_file_data || d.cvFileData || null,
           signature: d.signature || d.signature_data || d.signatureData || null,
@@ -483,94 +489,79 @@ class Database {
           specialtyFr: d.specialty_fr || d.specialty,
           specialtyAr: d.specialty_ar,
           specialtyId: d.specialty_id,
-          reviewsCount: d.reviews_count,
-          reviewCount: d.review_count,
+          reviewsCount: Number(d.reviews_count) || 0,
+          reviewCount: Number(d.review_count) || 0,
           cnamReimbursement: d.cnam_reimbursement,
           cnamType: d.cnam_type,
           cnamCode: d.cnam_code,
-          insuranceAccepted: d.insurance_accepted,
-          active: d.active !== false && d.account_finalized !== false,
-          accountFinalized: d.account_finalized === true || d.accountFinalized === true,
-          createdAt: d.created_at
+          insuranceAccepted: d.insurance_accepted !== 0 && d.insurance_accepted !== false,
+          active: d.active !== 0 && d.active !== false && d.account_finalized !== 0 && d.account_finalized !== false,
+          accountFinalized: Boolean(d.account_finalized === 1 || d.account_finalized === true || d.accountFinalized === true),
+          createdAt: toIso(d.created_at)
         }));
       }
 
-      const uRes = await postgres.query('SELECT * FROM users;');
+      const uRes = await mysqlDb.query('SELECT * FROM users;');
       if (uRes.rows && uRes.rows.length) {
         this.data.users = uRes.rows.map(u => ({
           ...u,
           avatar: u.avatar || null,
           passwordHash: u.password_hash,
           doctorId: u.doctor_id,
-          createdAt: u.created_at
+          createdAt: toIso(u.created_at)
         }));
       }
 
-      const aRes = await postgres.query('SELECT * FROM appointments;');
+      const aRes = await mysqlDb.query('SELECT * FROM appointments;');
       if (aRes.rows && aRes.rows.length) {
-        this.data.appointments = aRes.rows.map(a => {
-          const billing = a.billing_details || a.billingDetails || null;
+        this.data.appointments = aRes.rows.map(a => ({
+          ...a,
+          patientId: a.patient_id,
+          patientName: a.patient_name,
+          patientPhone: a.patient_phone,
+          doctorId: a.doctor_id,
+          doctorName: a.doctor_name,
+          ticketNumber: a.ticket_number,
+          createdAt: toIso(a.created_at),
+          dateIso: a.date_iso || a.dateIso || null
+        }));
+      }
+
+      const qRes = await mysqlDb.query('SELECT * FROM queue;');
+      if (qRes.rows && qRes.rows.length) {
+        this.data.queue = qRes.rows.map(q => {
+          const payload = parseJsonSafe(q.payload, {});
           return {
-            ...a,
-            ...(billing && typeof billing === 'object' ? {
-              baseFee: billing.baseFee,
-              total: billing.total,
-              partPatient: billing.partPatient,
-              partCnam: billing.partCnam,
-              mode: billing.mode,
-              cnam: billing.cnam,
-              acte: billing.acte,
-              extraActs: billing.extraActs,
-              isFreeControl: billing.isFreeControl,
-              paymentStatus: billing.paymentStatus,
-              statut: billing.statut,
-              paid: billing.paid,
-              validatedBy: billing.validatedBy,
-              validatedRole: billing.validatedRole,
-              completedAt: billing.completedAt,
-              notes: billing.notes || a.notes
-            } : {}),
-            billingDetails: billing,
-            patientId: a.patient_id,
-            patientName: a.patient_name,
-            patientPhone: a.patient_phone,
-            doctorId: a.doctor_id,
-            doctorName: a.doctor_name,
-            ticketNumber: a.ticket_number,
-            createdAt: a.created_at,
-            dateIso: a.date_iso || a.dateIso || null
+            ...payload,
+            ...q,
+            payload: undefined,
+            doctorId: q.doctor_id || payload.doctorId,
+            ticketNumber: q.ticket_number || payload.ticketNumber || payload.ticket,
+            patientName: q.patient_name || payload.patientName || payload.patient,
+            createdAt: toIso(q.created_at)
           };
         });
       }
 
-      const qRes = await postgres.query('SELECT * FROM queue;');
-      if (qRes.rows && qRes.rows.length) {
-        this.data.queue = qRes.rows.map(q => ({
-          ...q,
-          doctorId: q.doctor_id,
-          createdAt: q.created_at
-        }));
-      }
-
-      const pRes = await postgres.query('SELECT * FROM praticien_requests;');
+      const pRes = await mysqlDb.query('SELECT * FROM praticien_requests;');
       if (pRes.rows && pRes.rows.length) {
         this.data.praticienRequests = pRes.rows.map(p => ({
           ...p,
+          cnam: Boolean(p.cnam),
           specialtyId: p.specialty_id,
           cvFileName: p.cv_file_name,
           cvFileData: p.cv_file_data || null,
           signature: p.signature || p.signature_data || p.signatureData || null,
           signatureData: p.signature_data || p.signature || p.signatureData || null,
           avatar: p.avatar || null,
-          doctorId: p.doctor_id || p.doctorId || null,
-          activationToken: p.activation_token || p.activationToken || null,
+          doctorId: p.doctor_id || null,
           accountFinalized: Boolean(p.account_finalized || p.accountFinalized),
-          createdAt: p.created_at
+          createdAt: toIso(p.created_at)
         }));
       }
 
       try {
-        const subRes = await postgres.query('SELECT * FROM doctor_subscriptions;');
+        const subRes = await mysqlDb.query('SELECT * FROM doctor_subscriptions;');
         if (subRes.rows && subRes.rows.length) {
           this.data.doctorSubscriptions = subRes.rows.map(s => ({
             id: s.id,
@@ -579,16 +570,16 @@ class Database {
             planName: s.plan_name,
             billingCycle: s.billing_cycle,
             status: s.status,
-            startsAt: s.starts_at,
-            expiresAt: s.expires_at,
+            startsAt: toIso(s.starts_at),
+            expiresAt: toIso(s.expires_at),
             lastPaymentId: s.last_payment_id,
-            updatedAt: s.updated_at
+            updatedAt: toIso(s.updated_at)
           }));
         }
       } catch (e) { /* table may not exist yet */ }
 
       try {
-        const payRes = await postgres.query('SELECT * FROM offline_payments ORDER BY created_at DESC;');
+        const payRes = await mysqlDb.query('SELECT * FROM offline_payments ORDER BY created_at DESC;');
         if (payRes.rows && payRes.rows.length) {
           this.data.offlinePayments = payRes.rows.map(p => ({
             id: p.id,
@@ -606,24 +597,27 @@ class Database {
             notes: p.notes,
             status: p.status,
             reviewedBy: p.reviewed_by,
-            reviewedAt: p.reviewed_at,
+            reviewedAt: toIso(p.reviewed_at),
             rejectionReason: p.rejection_reason,
-            createdAt: p.created_at
+            createdAt: toIso(p.created_at)
           }));
         }
       } catch (e) { /* table may not exist yet */ }
 
       const loadJsonBacked = async (sql, targetKey, mapper) => {
         try {
-          const r = await postgres.query(sql);
+          const r = await mysqlDb.query(sql);
           if (r.rows && r.rows.length) {
-            this.data[targetKey] = r.rows.map(mapper);
+            this.data[targetKey] = r.rows.map(row => {
+              const payload = parseJsonSafe(row.payload, {});
+              return mapper(row, payload);
+            });
           }
         } catch (e) { /* ignore if table not ready */ }
       };
 
-      await loadJsonBacked('SELECT * FROM reviews ORDER BY created_at DESC;', 'reviews', r => ({
-        ...(r.payload || {}),
+      await loadJsonBacked('SELECT * FROM reviews ORDER BY created_at DESC;', 'reviews', (r, payload) => ({
+        ...payload,
         id: r.id,
         doctorId: r.doctor_id,
         patientId: r.patient_id,
@@ -631,33 +625,33 @@ class Database {
         rating: Number(r.rating) || 5.0,
         comment: r.comment || '',
         status: r.status || 'PUBLIÉ',
-        createdAt: r.created_at
+        createdAt: toIso(r.created_at)
       }));
 
-      await loadJsonBacked('SELECT * FROM prescriptions ORDER BY created_at DESC;', 'prescriptions', r => ({
-        ...(r.payload || {}),
+      await loadJsonBacked('SELECT * FROM prescriptions ORDER BY created_at DESC;', 'prescriptions', (r, payload) => ({
+        ...payload,
         id: r.id,
         appointmentId: r.appointment_id,
         patientId: r.patient_id,
         doctorId: r.doctor_id,
-        medications: r.medications || r.payload?.medications || [],
-        notes: r.notes || r.payload?.notes || '',
-        createdAt: r.created_at
+        medications: parseJsonSafe(r.medications, payload?.medications || []),
+        notes: r.notes || payload?.notes || '',
+        createdAt: toIso(r.created_at)
       }));
 
-      await loadJsonBacked('SELECT * FROM patient_health_records;', 'patientHealthRecords', r => ({
-        ...(r.payload || {}),
+      await loadJsonBacked('SELECT * FROM patient_health_records;', 'patientHealthRecords', (r, payload) => ({
+        ...payload,
         id: r.id,
         patientId: r.patient_id,
-        bloodType: r.blood_type || r.payload?.bloodType || null,
-        allergies: r.allergies || r.payload?.allergies || '',
-        chronicConditions: r.chronic_conditions || r.payload?.chronicConditions || '',
-        emergencyContact: r.emergency_contact || r.payload?.emergencyContact || null,
-        createdAt: r.created_at
+        bloodType: r.blood_type || payload?.bloodType || null,
+        allergies: parseJsonSafe(r.allergies, r.allergies || payload?.allergies || ''),
+        chronicConditions: parseJsonSafe(r.chronic_conditions, r.chronic_conditions || payload?.chronicConditions || ''),
+        emergencyContact: parseJsonSafe(r.emergency_contact, payload?.emergencyContact || null),
+        createdAt: toIso(r.created_at)
       }));
 
-      await loadJsonBacked('SELECT * FROM medical_documents ORDER BY created_at DESC;', 'medicalDocuments', r => ({
-        ...(r.payload || {}),
+      await loadJsonBacked('SELECT * FROM medical_documents ORDER BY created_at DESC;', 'medicalDocuments', (r, payload) => ({
+        ...payload,
         id: r.id,
         patientId: r.patient_id,
         doctorId: r.doctor_id,
@@ -665,21 +659,21 @@ class Database {
         documentType: r.document_type,
         fileUrl: r.file_url,
         fileName: r.file_name,
-        createdAt: r.created_at
+        createdAt: toIso(r.created_at)
       }));
 
-      await loadJsonBacked('SELECT * FROM dependents ORDER BY created_at DESC;', 'dependents', r => ({
-        ...(r.payload || {}),
+      await loadJsonBacked('SELECT * FROM dependents ORDER BY created_at DESC;', 'dependents', (r, payload) => ({
+        ...payload,
         id: r.id,
         userId: r.user_id,
         name: r.name,
         relationship: r.relationship,
         dateOfBirth: r.date_of_birth,
-        createdAt: r.created_at
+        createdAt: toIso(r.created_at)
       }));
 
-      await loadJsonBacked('SELECT * FROM claims ORDER BY created_at DESC;', 'claims', r => ({
-        ...(r.payload || {}),
+      await loadJsonBacked('SELECT * FROM claims ORDER BY created_at DESC;', 'claims', (r, payload) => ({
+        ...payload,
         id: r.id,
         patientId: r.patient_id,
         doctorId: r.doctor_id,
@@ -687,269 +681,573 @@ class Database {
         amount: r.amount,
         cnamCode: r.cnam_code,
         status: r.status,
-        createdAt: r.created_at
+        createdAt: toIso(r.created_at)
       }));
 
-      await loadJsonBacked('SELECT * FROM revoked_tokens;', 'revokedTokens', r => ({
+      await loadJsonBacked('SELECT * FROM revoked_tokens;', 'revokedTokens', (r) => ({
         id: r.id,
         token: r.token,
-        expiresAt: r.expires_at,
-        revokedAt: r.revoked_at
+        expiresAt: toIso(r.expires_at),
+        revokedAt: toIso(r.revoked_at)
       }));
 
-      await loadJsonBacked('SELECT * FROM notifications ORDER BY created_at DESC;', 'notifications', r => ({
-        ...(r.payload || {}),
+      await loadJsonBacked('SELECT * FROM notifications ORDER BY created_at DESC;', 'notifications', (r, payload) => ({
+        ...payload,
         id: r.id,
-        space: r.space || r.payload?.space || 'admin',
-        category: r.category || r.payload?.category || 'system',
+        space: r.space || payload?.space || 'admin',
+        category: r.category || payload?.category || 'system',
         title: r.title,
         message: r.message,
         read: Boolean(r.read),
-        createdAt: r.created_at
+        createdAt: toIso(r.created_at)
       }));
 
-      await loadJsonBacked('SELECT * FROM referral_letters ORDER BY created_at DESC;', 'referralLetters', r => ({
-        ...(r.payload || {}),
+      await loadJsonBacked('SELECT * FROM referral_letters ORDER BY created_at DESC;', 'referralLetters', (r, payload) => ({
+        ...payload,
         id: r.id,
         fromDoctorId: r.from_doctor_id,
         toDoctorId: r.to_doctor_id,
         patientId: r.patient_id,
         patientName: r.patient_name,
         status: r.status,
-        createdAt: r.created_at
+        createdAt: toIso(r.created_at)
       }));
 
       try {
-        const schedRes = await postgres.query('SELECT * FROM doctor_schedules;');
+        const auditRes = await mysqlDb.query('SELECT * FROM audit_logs ORDER BY timestamp DESC LIMIT 5000;');
+        if (auditRes.rows && auditRes.rows.length) {
+          this.data.auditLogs = auditRes.rows.map(a => ({
+            id: a.id,
+            timestamp: toIso(a.timestamp),
+            tunisTime: a.tunis_time,
+            prevHash: a.prev_hash,
+            hash: a.hash,
+            action: a.action,
+            actor: parseJsonSafe(a.actor, {}),
+            resource: a.resource,
+            clientIp: a.client_ip,
+            status: a.status,
+            details: a.details,
+            compliance: a.compliance
+          }));
+        }
+      } catch (e) { /* ignore */ }
+
+      try {
+        const schedRes = await mysqlDb.query('SELECT * FROM doctor_schedules;');
         if (schedRes.rows && schedRes.rows.length) {
           const map = { ...(this.data.doctorSchedules || {}) };
           for (const row of schedRes.rows) {
-            if (row.doctor_id && row.schedule) map[row.doctor_id] = row.schedule;
+            const parsed = parseJsonSafe(row.schedule, null);
+            if (row.doctor_id && parsed) map[row.doctor_id] = parsed;
           }
           this.data.doctorSchedules = map;
         }
       } catch (e) { /* ignore */ }
 
       this.save();
-      console.log(`✅ [DB] Hydrated ${this.data.doctors.length} doctors and ${this.data.users.length} users directly from PostgreSQL.`);
+      console.log(`✅ [DB] Hydrated ${this.data.doctors.length} doctors and ${this.data.users.length} users directly from MySQL.`);
       return true;
     } catch (e) {
-      console.warn('[DB] loadFromPostgres note:', e.message);
+      console.warn('[DB] loadFromMysql note:', e.message);
       return false;
     }
   }
 
+  async loadFromPostgres() {
+    return this.loadFromMysql();
+  }
+
+  isMysqlConnected() {
+    return mysqlDb.isMysqlConnected();
+  }
+
   isPostgresConnected() {
-    return postgres.isPostgresConnected();
+    return mysqlDb.isMysqlConnected();
+  }
+
+  async mysqlQuery(text, params) {
+    return mysqlDb.query(text, params);
   }
 
   async pgQuery(text, params) {
-    return postgres.query(text, params);
+    return mysqlDb.query(text, params);
   }
 
-  getPostgresStatus() {
+  getMysqlStatus() {
     return {
-      connected: postgres.isPostgresConnected(),
-      lastError: postgres.getLastError(),
-      config: postgres.getConfigSummary()
+      connected: mysqlDb.isMysqlConnected(),
+      lastError: mysqlDb.getLastError(),
+      config: mysqlDb.getConfigSummary()
     };
   }
 
-  async syncToPostgres(collection, action, item) {
-    if (!postgres.isPostgresConnected()) return;
+  getPostgresStatus() {
+    return this.getMysqlStatus();
+  }
+
+  async syncToMysql(collection, action, item) {
+    if (!mysqlDb.isMysqlConnected()) return;
     try {
       if (collection === 'users') {
         if (action === 'insert' || action === 'update') {
-          await postgres.query(
+          await mysqlDb.query(
             `INSERT INTO users (uuid, email, password_hash, name, role, doctor_id, phone, avatar, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-             ON CONFLICT (email) DO UPDATE SET password_hash = EXCLUDED.password_hash, name = EXCLUDED.name, role = EXCLUDED.role, doctor_id = EXCLUDED.doctor_id, phone = EXCLUDED.phone, avatar = EXCLUDED.avatar;`,
-            [item.uuid, item.email, item.passwordHash || item.password_hash, item.name, item.role || 'PATIENT', item.doctorId || item.doctor_id || null, item.phone || null, item.avatar || null, item.createdAt || new Date().toISOString()]
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON DUPLICATE KEY UPDATE
+               password_hash = VALUES(password_hash),
+               name = VALUES(name),
+               role = VALUES(role),
+               doctor_id = VALUES(doctor_id),
+               phone = VALUES(phone),
+               avatar = VALUES(avatar);`,
+            [
+              item.uuid,
+              item.email,
+              item.passwordHash || item.password_hash,
+              item.name,
+              item.role || 'PATIENT',
+              item.doctorId || item.doctor_id || null,
+              item.phone || null,
+              item.avatar || null,
+              toMySqlDate(item.createdAt) || new Date()
+            ]
           );
         } else if (action === 'remove') {
-          await postgres.query(`DELETE FROM users WHERE uuid = $1;`, [item.uuid]);
+          await mysqlDb.query(`DELETE FROM users WHERE uuid = ?;`, [item.uuid]);
         }
       } else if (collection === 'doctors') {
         if (action === 'insert' || action === 'update') {
-          await postgres.query(
+          await mysqlDb.query(
             `INSERT INTO doctors (id, uuid, name, title, specialty, city, delegation, address, phone, email, fee, cnam, telehealth, rating, reviews_count, avatar, cv_file_name, cv_file_data, signature, signature_data, active, account_finalized, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23)
-             ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, specialty = EXCLUDED.specialty, city = EXCLUDED.city, fee = EXCLUDED.fee, cnam = EXCLUDED.cnam, avatar = EXCLUDED.avatar, cv_file_name = EXCLUDED.cv_file_name, cv_file_data = EXCLUDED.cv_file_data, signature = EXCLUDED.signature, signature_data = EXCLUDED.signature_data, rating = EXCLUDED.rating, reviews_count = EXCLUDED.reviews_count, active = EXCLUDED.active, account_finalized = EXCLUDED.account_finalized;`,
-            [item.id, item.uuid || item.id, item.name, item.title || 'Dr.', item.specialty || item.spec, item.city, item.delegation, item.address, item.phone, item.email, item.fee || '70 TND', item.cnam !== false, item.telehealth === true, item.rating || 5.0, item.reviewsCount || 0, item.avatar || null, item.cvFileName || item.cv_file_name || null, item.cvFileData || item.cv_file_data || null, item.signature || item.signatureData || null, item.signatureData || item.signature || null, item.active !== false && item.accountFinalized !== false, item.accountFinalized === true, item.createdAt || new Date().toISOString()]
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON DUPLICATE KEY UPDATE
+               name = VALUES(name),
+               specialty = VALUES(specialty),
+               city = VALUES(city),
+               fee = VALUES(fee),
+               cnam = VALUES(cnam),
+               avatar = VALUES(avatar),
+               cv_file_name = VALUES(cv_file_name),
+               cv_file_data = VALUES(cv_file_data),
+               signature = VALUES(signature),
+               signature_data = VALUES(signature_data),
+               rating = VALUES(rating),
+               reviews_count = VALUES(reviews_count),
+               active = VALUES(active),
+               account_finalized = VALUES(account_finalized);`,
+            [
+              item.id,
+              item.uuid || item.id,
+              item.name,
+              item.title || 'Dr.',
+              item.specialty || item.spec,
+              item.city,
+              item.delegation,
+              item.address,
+              item.phone,
+              item.email,
+              item.fee || '70 TND',
+              item.cnam !== false ? 1 : 0,
+              item.telehealth === true ? 1 : 0,
+              Number(item.rating) || 5.0,
+              Number(item.reviewsCount) || 0,
+              item.avatar || null,
+              item.cvFileName || item.cv_file_name || null,
+              item.cvFileData || item.cv_file_data || null,
+              item.signature || item.signatureData || null,
+              item.signatureData || item.signature || null,
+              (item.active !== false && item.accountFinalized !== false) ? 1 : 0,
+              item.accountFinalized === true ? 1 : 0,
+              toMySqlDate(item.createdAt) || new Date()
+            ]
           );
         } else if (action === 'remove') {
-          await postgres.query(`DELETE FROM doctors WHERE id = $1;`, [item.id]);
+          await mysqlDb.query(`DELETE FROM doctors WHERE id = ?;`, [item.id]);
         }
       } else if (collection === 'reviews') {
         if (action === 'insert' || action === 'update') {
-          await postgres.query(
+          await mysqlDb.query(
             `INSERT INTO reviews (id, doctor_id, patient_id, patient_name, rating, comment, status, payload, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-             ON CONFLICT (id) DO UPDATE SET rating = EXCLUDED.rating, comment = EXCLUDED.comment, status = EXCLUDED.status, payload = EXCLUDED.payload;`,
-            [item.id, item.doctorId, item.patientId || null, item.patientName || item.patient, parseFloat(item.rating) || 5.0, item.comment || '', (item.status || 'PUBLIÉ').toUpperCase(), JSON.stringify(item), item.createdAt || new Date().toISOString()]
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON DUPLICATE KEY UPDATE
+               rating = VALUES(rating),
+               comment = VALUES(comment),
+               status = VALUES(status),
+               payload = VALUES(payload);`,
+            [
+              item.id,
+              item.doctorId,
+              item.patientId || null,
+              item.patientName || item.patient,
+              parseFloat(item.rating) || 5.0,
+              item.comment || '',
+              (item.status || 'PUBLIÉ').toUpperCase(),
+              JSON.stringify(item),
+              toMySqlDate(item.createdAt) || new Date()
+            ]
           );
         } else if (action === 'remove') {
-          await postgres.query(`DELETE FROM reviews WHERE id = $1;`, [item.id]);
+          await mysqlDb.query(`DELETE FROM reviews WHERE id = ?;`, [item.id]);
         }
       } else if (collection === 'appointments') {
         if (action === 'insert' || action === 'update') {
-          const normalizedDateIso = item.dateIso || item.date_iso || null;
-          const billingJson = item.billingDetails ? JSON.stringify(item.billingDetails) : null;
-          await postgres.query(
-            `INSERT INTO appointments (id, patient_id, patient_name, patient_phone, doctor_id, doctor_name, specialty, date, date_iso, time, type, fee, ticket_number, status, billing_details, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
-             ON CONFLICT (id) DO UPDATE SET status = EXCLUDED.status, time = EXCLUDED.time, fee = EXCLUDED.fee, date_iso = COALESCE(EXCLUDED.date_iso, appointments.date_iso), billing_details = COALESCE(EXCLUDED.billing_details, appointments.billing_details);`,
-            [item.id, item.patientId, item.patientName, item.patientPhone || null, item.doctorId, item.doctorName, item.specialty || null, item.date, normalizedDateIso, item.time, item.type || 'PRESENTIEL', item.fee || '70 TND', item.ticketNumber || null, item.status || 'CONFIRMED', billingJson, item.createdAt || new Date().toISOString()]
+          await mysqlDb.query(
+            `INSERT INTO appointments (id, patient_id, patient_name, patient_phone, doctor_id, doctor_name, specialty, date, date_iso, time, type, fee, ticket_number, status, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON DUPLICATE KEY UPDATE
+               status = VALUES(status),
+               time = VALUES(time),
+               date = VALUES(date),
+               date_iso = VALUES(date_iso);`,
+            [
+              item.id,
+              item.patientId,
+              item.patientName,
+              item.patientPhone || null,
+              item.doctorId,
+              item.doctorName,
+              item.specialty || null,
+              item.date,
+              item.dateIso || item.date_iso || null,
+              item.time,
+              item.type || 'PRESENTIEL',
+              item.fee || '70 TND',
+              item.ticketNumber || null,
+              item.status || 'CONFIRMED',
+              toMySqlDate(item.createdAt) || new Date()
+            ]
           );
         } else if (action === 'remove') {
-          await postgres.query(`DELETE FROM appointments WHERE id = $1;`, [item.id]);
+          await mysqlDb.query(`DELETE FROM appointments WHERE id = ?;`, [item.id]);
         }
       } else if (collection === 'praticienRequests') {
         if (action === 'insert' || action === 'update') {
-          await postgres.query(
-            `INSERT INTO praticien_requests (id, uuid, name, firstname, lastname, email, phone, postal, objet, spec, specialty_id, city, delegation, address, ordre, cnam, cv_file_name, cv_file_data, signature, signature_data, avatar, fee, date, status, doctor_id, account_finalized, activation_token, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28)
-             ON CONFLICT (id) DO UPDATE SET status = EXCLUDED.status, cv_file_name = EXCLUDED.cv_file_name, cv_file_data = EXCLUDED.cv_file_data, signature = EXCLUDED.signature, signature_data = EXCLUDED.signature_data, avatar = EXCLUDED.avatar, doctor_id = EXCLUDED.doctor_id, account_finalized = EXCLUDED.account_finalized, activation_token = COALESCE(EXCLUDED.activation_token, praticien_requests.activation_token);`,
-            [item.id, item.uuid || item.id, item.name, item.firstname || null, item.lastname || null, item.email, item.phone || null, item.postal || null, item.objet || null, item.spec || null, item.specialtyId || null, item.city || null, item.delegation || null, item.address || null, item.ordre || null, item.cnam === true, item.cvFileName || item.cv_file_name || null, item.cvFileData || item.cv_file_data || null, item.signature || item.signatureData || null, item.signatureData || item.signature || null, item.avatar || null, item.fee || '70 TND', item.date || null, item.status || 'PENDING', item.doctorId || null, item.accountFinalized === true, item.activationToken || item.activation_token || null, item.createdAt || new Date().toISOString()]
+          await mysqlDb.query(
+            `INSERT INTO praticien_requests (id, uuid, name, firstname, lastname, email, phone, postal, objet, spec, specialty_id, city, delegation, address, ordre, cnam, cv_file_name, cv_file_data, signature, signature_data, avatar, fee, date, status, doctor_id, account_finalized, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON DUPLICATE KEY UPDATE
+               status = VALUES(status),
+               cv_file_name = VALUES(cv_file_name),
+               cv_file_data = VALUES(cv_file_data),
+               signature = VALUES(signature),
+               signature_data = VALUES(signature_data),
+               avatar = VALUES(avatar),
+               doctor_id = VALUES(doctor_id),
+               account_finalized = VALUES(account_finalized);`,
+            [
+              item.id,
+              item.uuid || item.id,
+              item.name,
+              item.firstname || null,
+              item.lastname || null,
+              item.email,
+              item.phone || null,
+              item.postal || null,
+              item.objet || null,
+              item.spec || null,
+              item.specialtyId || null,
+              item.city || null,
+              item.delegation || null,
+              item.address || null,
+              item.ordre || null,
+              item.cnam === true ? 1 : 0,
+              item.cvFileName || item.cv_file_name || null,
+              item.cvFileData || item.cv_file_data || null,
+              item.signature || item.signatureData || null,
+              item.signatureData || item.signature || null,
+              item.avatar || null,
+              item.fee || '70 TND',
+              item.date || null,
+              item.status || 'PENDING',
+              item.doctorId || null,
+              item.accountFinalized === true ? 1 : 0,
+              toMySqlDate(item.createdAt) || new Date()
+            ]
           );
         }
       } else if (collection === 'auditLogs' && action === 'insert') {
-        await postgres.query(
-          `INSERT INTO audit_logs (id, timestamp, tunis_time, prev_hash, hash, action, actor, resource, client_ip, status, details, compliance)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-           ON CONFLICT (id) DO NOTHING;`,
-          [item.id, item.timestamp || new Date().toISOString(), item.tunisTime || null, item.prevHash || null, item.hash || 'hash', item.action, JSON.stringify(item.actor || {}), item.resource || null, item.clientIp || null, item.status || null, item.details || null, item.compliance || 'INPDP_TUNISIE_2004_63']
+        await mysqlDb.query(
+          `INSERT IGNORE INTO audit_logs (id, timestamp, tunis_time, prev_hash, hash, action, actor, resource, client_ip, status, details, compliance)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
+          [
+            item.id,
+            toMySqlDate(item.timestamp) || new Date(),
+            item.tunisTime || null,
+            item.prevHash || null,
+            item.hash || 'hash',
+            item.action,
+            JSON.stringify(item.actor || {}),
+            item.resource || null,
+            item.clientIp || null,
+            item.status || null,
+            item.details || null,
+            item.compliance || 'INPDP_TUNISIE_2004_63'
+          ]
         );
       } else if (collection === 'doctorSubscriptions') {
         if (action === 'insert' || action === 'update') {
-          await postgres.query(
+          await mysqlDb.query(
             `INSERT INTO doctor_subscriptions (id, doctor_id, plan_id, plan_name, billing_cycle, status, starts_at, expires_at, last_payment_id, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-             ON CONFLICT (doctor_id) DO UPDATE SET
-               plan_id = EXCLUDED.plan_id,
-               plan_name = EXCLUDED.plan_name,
-               billing_cycle = EXCLUDED.billing_cycle,
-               status = EXCLUDED.status,
-               starts_at = EXCLUDED.starts_at,
-               expires_at = EXCLUDED.expires_at,
-               last_payment_id = EXCLUDED.last_payment_id,
-               updated_at = EXCLUDED.updated_at;`,
-            [item.id, item.doctorId, item.planId, item.planName || null, item.billingCycle || 'monthly', item.status || 'pending', item.startsAt || null, item.expiresAt || null, item.lastPaymentId || null, item.updatedAt || new Date().toISOString()]
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON DUPLICATE KEY UPDATE
+               plan_id = VALUES(plan_id),
+               plan_name = VALUES(plan_name),
+               billing_cycle = VALUES(billing_cycle),
+               status = VALUES(status),
+               starts_at = VALUES(starts_at),
+               expires_at = VALUES(expires_at),
+               last_payment_id = VALUES(last_payment_id),
+               updated_at = VALUES(updated_at);`,
+            [
+              item.id,
+              item.doctorId,
+              item.planId,
+              item.planName || null,
+              item.billingCycle || 'monthly',
+              item.status || 'pending',
+              toMySqlDate(item.startsAt),
+              toMySqlDate(item.expiresAt),
+              item.lastPaymentId || null,
+              toMySqlDate(item.updatedAt) || new Date()
+            ]
           );
         }
       } else if (collection === 'offlinePayments') {
         if (action === 'insert' || action === 'update') {
-          await postgres.query(
+          await mysqlDb.query(
             `INSERT INTO offline_payments (id, reference_code, doctor_id, doctor_name, doctor_email, plan_id, plan_name, billing_cycle, amount_tnd, method, transaction_ref, receipt_url, notes, status, reviewed_by, reviewed_at, rejection_reason, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
-             ON CONFLICT (id) DO UPDATE SET
-               status = EXCLUDED.status,
-               reviewed_by = EXCLUDED.reviewed_by,
-               reviewed_at = EXCLUDED.reviewed_at,
-               rejection_reason = EXCLUDED.rejection_reason;`,
-            [item.id, item.referenceCode, item.doctorId, item.doctorName || null, item.doctorEmail || null, item.planId, item.planName || null, item.billingCycle || 'monthly', Number(item.amountTnd) || 0, item.method, item.transactionRef || null, item.receiptUrl || null, item.notes || null, item.status || 'pending', item.reviewedBy || null, item.reviewedAt || null, item.rejectionReason || null, item.createdAt || new Date().toISOString()]
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON DUPLICATE KEY UPDATE
+               status = VALUES(status),
+               reviewed_by = VALUES(reviewed_by),
+               reviewed_at = VALUES(reviewed_at),
+               rejection_reason = VALUES(rejection_reason);`,
+            [
+              item.id,
+              item.referenceCode,
+              item.doctorId,
+              item.doctorName || null,
+              item.doctorEmail || null,
+              item.planId,
+              item.planName || null,
+              item.billingCycle || 'monthly',
+              Number(item.amountTnd) || 0,
+              item.method,
+              item.transactionRef || null,
+              item.receiptUrl || null,
+              item.notes || null,
+              item.status || 'pending',
+              item.reviewedBy || null,
+              toMySqlDate(item.reviewedAt),
+              item.rejectionReason || null,
+              toMySqlDate(item.createdAt) || new Date()
+            ]
           );
         }
       } else if (collection === 'queue') {
         if (action === 'insert' || action === 'update') {
-          await postgres.query(
+          const qId = item.id || item.uuid || `q-${Date.now()}`;
+          await mysqlDb.query(
             `INSERT INTO queue (id, doctor_id, ticket_number, patient_name, status, position, estimated_wait_minutes, payload, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-             ON CONFLICT (id) DO UPDATE SET status = EXCLUDED.status, position = EXCLUDED.position, estimated_wait_minutes = EXCLUDED.estimated_wait_minutes, payload = EXCLUDED.payload;`,
-            [item.id, item.doctorId || null, item.ticketNumber || item.ticket || null, item.patientName || item.patient || null, item.status || 'WAITING', Number(item.position) || 1, Number(item.estimatedWaitMinutes) || 15, JSON.stringify(item), item.createdAt || new Date().toISOString()]
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON DUPLICATE KEY UPDATE
+               status = VALUES(status),
+               position = VALUES(position),
+               estimated_wait_minutes = VALUES(estimated_wait_minutes),
+               payload = VALUES(payload);`,
+            [
+              qId,
+              item.doctorId || null,
+              item.ticketNumber || item.ticket || null,
+              item.patientName || item.patient || null,
+              item.status || item.stage || 'WAITING',
+              Number(item.position || item.rank) || 1,
+              Number(item.estimatedWaitMinutes) || 15,
+              JSON.stringify(item),
+              toMySqlDate(item.createdAt) || new Date()
+            ]
           );
         } else if (action === 'remove') {
-          await postgres.query(`DELETE FROM queue WHERE id = $1;`, [item.id]);
+          await mysqlDb.query(`DELETE FROM queue WHERE id = ?;`, [item.id || item.uuid]);
         }
       } else if (collection === 'prescriptions') {
         if (action === 'insert' || action === 'update') {
-          await postgres.query(
+          await mysqlDb.query(
             `INSERT INTO prescriptions (id, appointment_id, patient_id, doctor_id, medications, notes, payload, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-             ON CONFLICT (id) DO UPDATE SET medications = EXCLUDED.medications, notes = EXCLUDED.notes, payload = EXCLUDED.payload;`,
-            [item.id, item.appointmentId || null, item.patientId || null, item.doctorId || null, JSON.stringify(item.medications || []), item.notes || '', JSON.stringify(item), item.createdAt || new Date().toISOString()]
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+             ON DUPLICATE KEY UPDATE
+               medications = VALUES(medications),
+               notes = VALUES(notes),
+               payload = VALUES(payload);`,
+            [
+              item.id,
+              item.appointmentId || null,
+              item.patientId || null,
+              item.doctorId || null,
+              JSON.stringify(item.medications || item.drugs || []),
+              item.notes || '',
+              JSON.stringify(item),
+              toMySqlDate(item.createdAt) || new Date()
+            ]
           );
         } else if (action === 'remove') {
-          await postgres.query(`DELETE FROM prescriptions WHERE id = $1;`, [item.id]);
+          await mysqlDb.query(`DELETE FROM prescriptions WHERE id = ?;`, [item.id]);
         }
       } else if (collection === 'patientHealthRecords') {
         if (action === 'insert' || action === 'update') {
           const recId = item.id || `ehr-${item.patientId}`;
-          await postgres.query(
+          await mysqlDb.query(
             `INSERT INTO patient_health_records (id, patient_id, blood_type, allergies, chronic_conditions, emergency_contact, payload, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-             ON CONFLICT (patient_id) DO UPDATE SET blood_type = EXCLUDED.blood_type, allergies = EXCLUDED.allergies, chronic_conditions = EXCLUDED.chronic_conditions, emergency_contact = EXCLUDED.emergency_contact, payload = EXCLUDED.payload;`,
-            [recId, item.patientId, item.bloodType || null, typeof item.allergies === 'string' ? item.allergies : JSON.stringify(item.allergies || ''), typeof item.chronicConditions === 'string' ? item.chronicConditions : JSON.stringify(item.chronicConditions || ''), JSON.stringify(item.emergencyContact || null), JSON.stringify(item), item.createdAt || new Date().toISOString()]
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+             ON DUPLICATE KEY UPDATE
+               blood_type = VALUES(blood_type),
+               allergies = VALUES(allergies),
+               chronic_conditions = VALUES(chronic_conditions),
+               emergency_contact = VALUES(emergency_contact),
+               payload = VALUES(payload);`,
+            [
+              recId,
+              item.patientId,
+              item.bloodType || null,
+              typeof item.allergies === 'string' ? item.allergies : JSON.stringify(item.allergies || ''),
+              typeof item.chronicConditions === 'string' ? item.chronicConditions : JSON.stringify(item.chronicConditions || item.chronicDiseases || ''),
+              JSON.stringify(item.emergencyContact || null),
+              JSON.stringify(item),
+              toMySqlDate(item.createdAt) || new Date()
+            ]
           );
         } else if (action === 'remove') {
-          await postgres.query(`DELETE FROM patient_health_records WHERE id = $1 OR patient_id = $2;`, [item.id || null, item.patientId || null]);
+          await mysqlDb.query(`DELETE FROM patient_health_records WHERE id = ? OR patient_id = ?;`, [item.id || null, item.patientId || null]);
         }
       } else if (collection === 'medicalDocuments') {
         if (action === 'insert' || action === 'update') {
-          await postgres.query(
+          await mysqlDb.query(
             `INSERT INTO medical_documents (id, patient_id, doctor_id, title, document_type, file_url, file_name, payload, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-             ON CONFLICT (id) DO UPDATE SET title = EXCLUDED.title, document_type = EXCLUDED.document_type, file_url = EXCLUDED.file_url, payload = EXCLUDED.payload;`,
-            [item.id, item.patientId || null, item.doctorId || null, item.title || null, item.documentType || item.type || null, item.fileUrl || item.url || null, item.fileName || null, JSON.stringify(item), item.createdAt || new Date().toISOString()]
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON DUPLICATE KEY UPDATE
+               title = VALUES(title),
+               document_type = VALUES(document_type),
+               file_url = VALUES(file_url),
+               payload = VALUES(payload);`,
+            [
+              item.id,
+              item.patientId || null,
+              item.doctorId || null,
+              item.title || null,
+              item.documentType || item.category || item.type || null,
+              item.fileUrl || item.url || null,
+              item.fileName || null,
+              JSON.stringify(item),
+              toMySqlDate(item.createdAt) || new Date()
+            ]
           );
         } else if (action === 'remove') {
-          await postgres.query(`DELETE FROM medical_documents WHERE id = $1;`, [item.id]);
+          await mysqlDb.query(`DELETE FROM medical_documents WHERE id = ?;`, [item.id]);
         }
       } else if (collection === 'dependents') {
         if (action === 'insert' || action === 'update') {
-          await postgres.query(
+          await mysqlDb.query(
             `INSERT INTO dependents (id, user_id, name, relationship, date_of_birth, payload, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7)
-             ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, relationship = EXCLUDED.relationship, date_of_birth = EXCLUDED.date_of_birth, payload = EXCLUDED.payload;`,
-            [item.id, item.userId || item.patientId || null, item.name || null, item.relationship || item.relation || null, item.dateOfBirth || item.dob || null, JSON.stringify(item), item.createdAt || new Date().toISOString()]
+             VALUES (?, ?, ?, ?, ?, ?, ?)
+             ON DUPLICATE KEY UPDATE
+               name = VALUES(name),
+               relationship = VALUES(relationship),
+               date_of_birth = VALUES(date_of_birth),
+               payload = VALUES(payload);`,
+            [
+              item.id,
+              item.userId || item.patientId || null,
+              item.name || null,
+              item.relationship || item.relation || null,
+              item.dateOfBirth || item.birthDate || item.dob || null,
+              JSON.stringify(item),
+              toMySqlDate(item.createdAt) || new Date()
+            ]
           );
         } else if (action === 'remove') {
-          await postgres.query(`DELETE FROM dependents WHERE id = $1;`, [item.id]);
+          await mysqlDb.query(`DELETE FROM dependents WHERE id = ?;`, [item.id]);
         }
       } else if (collection === 'claims') {
         if (action === 'insert' || action === 'update') {
-          await postgres.query(
+          await mysqlDb.query(
             `INSERT INTO claims (id, patient_id, doctor_id, appointment_id, amount, cnam_code, status, payload, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-             ON CONFLICT (id) DO UPDATE SET status = EXCLUDED.status, amount = EXCLUDED.amount, payload = EXCLUDED.payload;`,
-            [item.id, item.patientId || null, item.doctorId || null, item.appointmentId || null, String(item.amount || ''), item.cnamCode || null, item.status || 'PENDING', JSON.stringify(item), item.createdAt || new Date().toISOString()]
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON DUPLICATE KEY UPDATE
+               status = VALUES(status),
+               amount = VALUES(amount),
+               payload = VALUES(payload);`,
+            [
+              item.id,
+              item.patientId || null,
+              item.doctorId || null,
+              item.appointmentId || null,
+              String(item.amount || ''),
+              item.cnamCode || null,
+              item.status || 'PENDING',
+              JSON.stringify(item),
+              toMySqlDate(item.createdAt) || new Date()
+            ]
           );
         } else if (action === 'remove') {
-          await postgres.query(`DELETE FROM claims WHERE id = $1;`, [item.id]);
+          await mysqlDb.query(`DELETE FROM claims WHERE id = ?;`, [item.id]);
         }
       } else if (collection === 'revokedTokens' && action === 'insert') {
         const tokId = item.id || `rev-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-        await postgres.query(
-          `INSERT INTO revoked_tokens (id, token, expires_at, revoked_at)
-           VALUES ($1, $2, $3, $4)
-           ON CONFLICT (id) DO NOTHING;`,
-          [tokId, item.token, item.expiresAt || null, item.revokedAt || new Date().toISOString()]
+        await mysqlDb.query(
+          `INSERT IGNORE INTO revoked_tokens (id, token, expires_at, revoked_at)
+           VALUES (?, ?, ?, ?);`,
+          [tokId, item.token, toMySqlDate(item.expiresAt), toMySqlDate(item.revokedAt) || new Date()]
         );
       } else if (collection === 'notifications') {
         if (action === 'insert' || action === 'update') {
-          await postgres.query(
-            `INSERT INTO notifications (id, space, category, title, message, read, payload, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-             ON CONFLICT (id) DO UPDATE SET read = EXCLUDED.read, title = EXCLUDED.title, message = EXCLUDED.message, payload = EXCLUDED.payload;`,
-            [item.id, item.space || 'admin', item.category || 'system', item.title || '', item.message || '', Boolean(item.read), JSON.stringify(item), item.createdAt || new Date().toISOString()]
+          await mysqlDb.query(
+            `INSERT INTO notifications (id, space, category, title, message, \`read\`, payload, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+             ON DUPLICATE KEY UPDATE
+               \`read\` = VALUES(\`read\`),
+               title = VALUES(title),
+               message = VALUES(message),
+               payload = VALUES(payload);`,
+            [
+              item.id,
+              item.space || 'admin',
+              item.category || 'system',
+              item.title || '',
+              item.message || '',
+              item.read ? 1 : 0,
+              JSON.stringify(item),
+              toMySqlDate(item.createdAt) || new Date()
+            ]
           );
         } else if (action === 'remove') {
-          await postgres.query(`DELETE FROM notifications WHERE id = $1;`, [item.id]);
+          await mysqlDb.query(`DELETE FROM notifications WHERE id = ?;`, [item.id]);
         }
       } else if (collection === 'referralLetters') {
         if (action === 'insert' || action === 'update') {
-          await postgres.query(
+          await mysqlDb.query(
             `INSERT INTO referral_letters (id, from_doctor_id, to_doctor_id, patient_id, patient_name, status, payload, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-             ON CONFLICT (id) DO UPDATE SET status = EXCLUDED.status, payload = EXCLUDED.payload;`,
-            [item.id, item.fromDoctorId || null, item.toDoctorId || null, item.patientId || null, item.patientName || null, item.status || 'UNREAD', JSON.stringify(item), item.createdAt || new Date().toISOString()]
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+             ON DUPLICATE KEY UPDATE
+               status = VALUES(status),
+               payload = VALUES(payload);`,
+            [
+              item.id,
+              item.fromDoctorId || null,
+              item.toDoctorId || null,
+              item.patientId || null,
+              item.patientName || null,
+              item.status || 'UNREAD',
+              JSON.stringify(item),
+              toMySqlDate(item.createdAt) || new Date()
+            ]
           );
         } else if (action === 'remove') {
-          await postgres.query(`DELETE FROM referral_letters WHERE id = $1;`, [item.id]);
+          await mysqlDb.query(`DELETE FROM referral_letters WHERE id = ?;`, [item.id]);
         }
       }
     } catch (err) {
-      console.warn(`[PostgreSQL Sync Error] ${collection} ${action}:`, err.message);
+      console.warn(`[MySQL Sync Error] ${collection} ${action}:`, err.message);
     }
   }
 
@@ -1091,20 +1389,14 @@ class Database {
   set(collection, items) {
     this.data[collection] = items;
     this.save();
-    if (collection === 'doctorSchedules' && items && typeof items === 'object' && postgres.isPostgresConnected()) {
-      const entries = Object.entries(items);
-      if (entries.length > 0) {
-        const nowIso = new Date().toISOString();
-        const docIds = entries.map(([docId]) => docId);
-        const schedulesJson = entries.map(([, sched]) => JSON.stringify(sched));
-        const updatedAts = entries.map(([, sched]) => sched?.updatedAt || nowIso);
-        // Single batched UNNEST upsert instead of N separate queries
-        postgres.query(
+    if (collection === 'doctorSchedules' && items && typeof items === 'object' && mysqlDb.isMysqlConnected()) {
+      for (const [docId, sched] of Object.entries(items)) {
+        mysqlDb.query(
           `INSERT INTO doctor_schedules (doctor_id, schedule, updated_at)
-           SELECT * FROM UNNEST($1::text[], $2::jsonb[], $3::timestamptz[])
-           ON CONFLICT (doctor_id) DO UPDATE SET schedule = EXCLUDED.schedule, updated_at = EXCLUDED.updated_at;`,
-          [docIds, schedulesJson, updatedAts]
-        ).catch(err => console.warn('[PostgreSQL Sync Error] doctorSchedules batch:', err.message));
+           VALUES (?, ?, ?)
+           ON DUPLICATE KEY UPDATE schedule = VALUES(schedule), updated_at = VALUES(updated_at);`,
+          [docId, JSON.stringify(sched), new Date()]
+        ).catch(err => console.warn('[MySQL Sync Error] doctorSchedules:', err.message));
       }
     }
   }
@@ -1120,58 +1412,12 @@ class Database {
   insert(collection, item) {
     if (!this.data[collection]) this.data[collection] = [];
     this.data[collection].unshift(item);
-    // Keep up to 5000 audit entries in memory cache (PostgreSQL retains full immutable INPDP ledger)
+    // Keep up to 5000 audit entries in memory cache (MySQL retains full immutable INPDP ledger)
     if (collection === 'auditLogs' && this.data[collection].length > 5000) {
       this.data[collection] = this.data[collection].slice(0, 5000);
     }
     this.save();
-    this.syncToPostgres(collection, 'insert', item);
-    return item;
-  }
-
-  /**
-   * Atomically insert an appointment with PostgreSQL UNIQUE index enforcement.
-   * When PostgreSQL is connected, awaits the INSERT first so concurrent writes
-   * across multiple server instances cannot double-book the same slot (PG 23505).
-   */
-  async insertAppointmentAtomic(item) {
-    if (postgres.isPostgresConnected()) {
-      const normalizedDateIso = item.dateIso || item.date_iso || null;
-      try {
-        await postgres.query(
-          `INSERT INTO appointments (id, patient_id, patient_name, patient_phone, doctor_id, doctor_name, specialty, date, date_iso, time, type, fee, ticket_number, status, created_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15);`,
-          [
-            item.id,
-            item.patientId,
-            item.patientName,
-            item.patientPhone || null,
-            item.doctorId,
-            item.doctorName,
-            item.specialty || null,
-            item.date,
-            normalizedDateIso,
-            item.time,
-            item.type || 'PRESENTIEL',
-            item.fee || '70 TND',
-            item.ticketNumber || null,
-            item.status || 'CONFIRMED',
-            item.createdAt || new Date().toISOString()
-          ]
-        );
-      } catch (err) {
-        if (err && err.code === '23505') {
-          const conflictErr = new Error('SLOT_CONFLICT');
-          conflictErr.code = 'SLOT_CONFLICT';
-          throw conflictErr;
-        }
-        throw err;
-      }
-    }
-
-    if (!this.data.appointments) this.data.appointments = [];
-    this.data.appointments.unshift(item);
-    this.save();
+    this.syncToMysql(collection, 'insert', item);
     return item;
   }
 
@@ -1181,7 +1427,7 @@ class Database {
     if (index !== -1) {
       this.data[collection][index] = { ...this.data[collection][index], ...updates };
       this.save();
-      this.syncToPostgres(collection, 'update', this.data[collection][index]);
+      this.syncToMysql(collection, 'update', this.data[collection][index]);
       return this.data[collection][index];
     }
     return null;
@@ -1195,7 +1441,7 @@ class Database {
     const removed = before !== this.data[collection].length;
     if (removed) {
       this.save();
-      if (removedItem) this.syncToPostgres(collection, 'remove', removedItem);
+      if (removedItem) this.syncToMysql(collection, 'remove', removedItem);
     }
     return removed;
   }
@@ -1240,13 +1486,13 @@ class Database {
     };
     this.data.doctorSchedules[doctorId] = updated;
     this.save();
-    if (postgres.isPostgresConnected()) {
-      postgres.query(
+    if (mysqlDb.isMysqlConnected()) {
+      mysqlDb.query(
         `INSERT INTO doctor_schedules (doctor_id, schedule, updated_at)
-         VALUES ($1, $2, $3)
-         ON CONFLICT (doctor_id) DO UPDATE SET schedule = EXCLUDED.schedule, updated_at = EXCLUDED.updated_at;`,
-        [doctorId, JSON.stringify(updated), updated.updatedAt]
-      ).catch(err => console.warn('[PostgreSQL Sync Error] saveDoctorSchedule:', err.message));
+         VALUES (?, ?, ?)
+         ON DUPLICATE KEY UPDATE schedule = VALUES(schedule), updated_at = VALUES(updated_at);`,
+        [doctorId, JSON.stringify(updated), new Date()]
+      ).catch(err => console.warn('[MySQL Sync Error] saveDoctorSchedule:', err.message));
     }
     return updated;
   }

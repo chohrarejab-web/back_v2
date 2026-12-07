@@ -4,7 +4,7 @@
  * Automatically removes invalid/expired tokens and uses multicast batching (zero N+1).
  */
 
-const postgres = require('../config/postgres');
+const mysqlDb = require('../config/mysql');
 const db = require('../config/database');
 
 let messaging = null;
@@ -79,19 +79,19 @@ async function registerDeviceToken({ fcmToken, userId, role = 'PATIENT', doctorI
   else list.unshift(record);
   db.save();
 
-  // 2. Persist in PostgreSQL
-  if (postgres.isPostgresConnected()) {
-    await postgres.query(
+  // 2. Persist in MySQL
+  if (mysqlDb.isMysqlConnected()) {
+    await mysqlDb.query(
       `INSERT INTO device_tokens (fcm_token, user_id, role, doctor_id, lang, platform, updated_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7)
-       ON CONFLICT (fcm_token) DO UPDATE SET
-         user_id = EXCLUDED.user_id,
-         role = EXCLUDED.role,
-         doctor_id = EXCLUDED.doctor_id,
-         lang = EXCLUDED.lang,
-         platform = EXCLUDED.platform,
-         updated_at = EXCLUDED.updated_at;`,
-      [fcmToken, userId, role, doctorId || null, lang || 'fr', platform || 'android', nowIso]
+       VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON DUPLICATE KEY UPDATE
+         user_id = VALUES(user_id),
+         role = VALUES(role),
+         doctor_id = VALUES(doctor_id),
+         lang = VALUES(lang),
+         platform = VALUES(platform),
+         updated_at = VALUES(updated_at);`,
+      [fcmToken, userId, role, doctorId || null, lang || 'fr', platform || 'android', new Date()]
     ).catch(err => console.warn('[FCM] DB register error:', err.message));
   }
 
@@ -109,12 +109,12 @@ async function unregisterDeviceToken({ fcmToken, userId }) {
   });
   db.save();
 
-  if (postgres.isPostgresConnected()) {
+  if (mysqlDb.isMysqlConnected()) {
     if (fcmToken) {
-      await postgres.query('DELETE FROM device_tokens WHERE fcm_token = $1;', [fcmToken])
+      await mysqlDb.query('DELETE FROM device_tokens WHERE fcm_token = ?;', [fcmToken])
         .catch(err => console.warn('[FCM] DB unregister error:', err.message));
     } else if (userId) {
-      await postgres.query('DELETE FROM device_tokens WHERE user_id = $1;', [userId])
+      await mysqlDb.query('DELETE FROM device_tokens WHERE user_id = ?;', [userId])
         .catch(err => console.warn('[FCM] DB unregister by user error:', err.message));
     }
   }
@@ -126,17 +126,17 @@ async function getTargetTokensForNotification(notif) {
   const { space, doctorId, patientId, userId } = notif || {};
   const pid = patientId || userId || null;
 
-  if (postgres.isPostgresConnected()) {
+  if (mysqlDb.isMysqlConnected()) {
     try {
       if ((space === 'doctor' || space === 'secretaire') && doctorId) {
-        const res = await postgres.query(
-          'SELECT fcm_token FROM device_tokens WHERE doctor_id = $1 OR user_id = $1;',
-          [doctorId]
+        const res = await mysqlDb.query(
+          'SELECT fcm_token FROM device_tokens WHERE doctor_id = ? OR user_id = ?;',
+          [doctorId, doctorId]
         );
         return res.rows.map(r => r.fcm_token);
       }
       if (space === 'patient' && pid) {
-        const res = await postgres.query('SELECT fcm_token FROM device_tokens WHERE user_id = $1;', [pid]);
+        const res = await mysqlDb.query('SELECT fcm_token FROM device_tokens WHERE user_id = ?;', [pid]);
         return res.rows.map(r => r.fcm_token);
       }
       return [];
@@ -160,16 +160,16 @@ async function getPushStatus({ userId = null, doctorId = null } = {}) {
   let totalDevices = getMemoryTokens().length;
   let userDevices = 0;
 
-  if (postgres.isPostgresConnected()) {
+  if (mysqlDb.isMysqlConnected()) {
     try {
-      const totalRes = await postgres.query('SELECT COUNT(*)::int AS cnt FROM device_tokens;');
-      totalDevices = totalRes.rows[0]?.cnt ?? 0;
+      const totalRes = await mysqlDb.query('SELECT COUNT(*) AS cnt FROM device_tokens;');
+      totalDevices = Number(totalRes.rows[0]?.cnt ?? 0);
       if (userId || doctorId) {
-        const uRes = await postgres.query(
-          'SELECT COUNT(*)::int AS cnt FROM device_tokens WHERE user_id = $1 OR ($2::text IS NOT NULL AND doctor_id = $2);',
-          [userId || '', doctorId || null]
+        const uRes = await mysqlDb.query(
+          'SELECT COUNT(*) AS cnt FROM device_tokens WHERE user_id = ? OR (? IS NOT NULL AND doctor_id = ?);',
+          [userId || '', doctorId || null, doctorId || null]
         );
-        userDevices = uRes.rows[0]?.cnt ?? 0;
+        userDevices = Number(uRes.rows[0]?.cnt ?? 0);
       }
     } catch (err) {
       console.warn('[FCM] Status query error:', err.message);
@@ -245,8 +245,9 @@ async function sendPushForNotification(notif) {
     const invalidSet = new Set(invalidTokens);
     db.data.deviceTokens = getMemoryTokens().filter(t => !invalidSet.has(t.fcmToken));
     db.save();
-    if (postgres.isPostgresConnected()) {
-      postgres.query('DELETE FROM device_tokens WHERE fcm_token = ANY($1::text[]);', [invalidTokens])
+    if (mysqlDb.isMysqlConnected()) {
+      const placeholders = invalidTokens.map(() => '?').join(', ');
+      mysqlDb.query(`DELETE FROM device_tokens WHERE fcm_token IN (${placeholders});`, invalidTokens)
         .catch(() => {});
     }
   }

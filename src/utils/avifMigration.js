@@ -33,7 +33,7 @@ async function normalizeImageValue(val) {
   return toAvifUrl(val);
 }
 
-async function migrateDatabaseImagesToAvif(db, postgres) {
+async function migrateDatabaseImagesToAvif(db, mysqlDb) {
   if (!db || !db.data) return { updated: 0 };
 
   let updatedCount = 0;
@@ -91,38 +91,21 @@ async function migrateDatabaseImagesToAvif(db, postgres) {
   if (updatedCount > 0) {
     db.save();
 
-    if (postgres && postgres.isPostgresConnected && postgres.isPostgresConnected()) {
+    const isConn = mysqlDb && ((mysqlDb.isMysqlConnected && mysqlDb.isMysqlConnected()) || (mysqlDb.isPostgresConnected && mysqlDb.isPostgresConnected()));
+    if (isConn) {
       try {
-        if (doctorUpdates.length > 0) {
-          await postgres.query(
-            `UPDATE doctors AS d
-             SET avatar = v.avatar
-             FROM UNNEST($1::text[], $2::text[]) AS v(id, avatar)
-             WHERE d.id = v.id;`,
-            [doctorUpdates.map(x => x.id), doctorUpdates.map(x => x.avatar)]
-          );
+        for (const x of doctorUpdates) {
+          await mysqlDb.query(`UPDATE doctors SET avatar = ? WHERE id = ?;`, [x.avatar, x.id]);
         }
-        if (userUpdates.length > 0) {
-          await postgres.query(
-            `UPDATE users AS u
-             SET avatar = v.avatar
-             FROM UNNEST($1::text[], $2::text[]) AS v(uuid, avatar)
-             WHERE u.uuid = v.uuid;`,
-            [userUpdates.map(x => x.uuid), userUpdates.map(x => x.avatar)]
-          );
+        for (const x of userUpdates) {
+          await mysqlDb.query(`UPDATE users SET avatar = ? WHERE uuid = ?;`, [x.avatar, x.uuid]);
         }
-        if (reqUpdates.length > 0) {
-          await postgres.query(
-            `UPDATE praticien_requests AS pr
-             SET avatar = v.avatar
-             FROM UNNEST($1::text[], $2::text[]) AS v(id, avatar)
-             WHERE pr.id = v.id;`,
-            [reqUpdates.map(x => x.id), reqUpdates.map(x => x.avatar)]
-          );
+        for (const x of reqUpdates) {
+          await mysqlDb.query(`UPDATE praticien_requests SET avatar = ? WHERE id = ?;`, [x.avatar, x.id]);
         }
-        console.log(`🖼️  [AVIF] Migrated ${updatedCount} database image record(s) to AVIF in PostgreSQL.`);
+        console.log(`🖼️  [AVIF] Migrated ${updatedCount} database image record(s) to AVIF in MySQL.`);
       } catch (err) {
-        console.warn('[AVIF] PostgreSQL batch update note:', err.message);
+        console.warn('[AVIF] MySQL batch update note:', err.message);
       }
     } else {
       console.log(`🖼️  [AVIF] Migrated ${updatedCount} database image record(s) to AVIF.`);
