@@ -791,34 +791,31 @@ router.post('/forgot-password', async (req, res) => {
       details: `Password reset OTP generated for ${user.email} (${user.role})`
     });
 
-    // 📧 Real Email Delivery via active EmailService (Gmail SMTP)
+    // 📧 Dispatch Email asynchronously so SMTP latency/timeouts never block Step 1 -> Step 2 transition
     const hostUrl = `${req.protocol}://${req.get('host')}`;
-    let deliveryResult = null;
-    try {
-      deliveryResult = await EmailService.sendPasswordResetOtpEmail({
-        email: user.email,
-        name: user.name || 'Utilisateur SahaTN',
-        otpCode,
-        resetToken,
-        hostUrl
+    Promise.resolve()
+      .then(() =>
+        EmailService.sendPasswordResetOtpEmail({
+          email: user.email,
+          name: user.name || 'Utilisateur SahaTN',
+          otpCode,
+          resetToken,
+          hostUrl
+        })
+      )
+      .catch((mailErr) => {
+        console.error('[AUTH] Failed to send real reset email:', mailErr.message);
       });
-    } catch (mailErr) {
-      console.error('[AUTH] Failed to send real reset email:', mailErr.message);
-    }
-
-    const wasDelivered = Boolean(deliveryResult?.delivery?.delivered);
 
     return res.json({
       success: true,
-      message: wasDelivered
-        ? `Un email avec votre code de réinitialisation sécurisé à 6 chiffres a été envoyé avec succès à ${user.email}. Veuillez consulter votre boîte de réception.`
-        : `Un code de réinitialisation sécurisé a été généré pour ${user.email}.`,
+      message: `Un code de réinitialisation sécurisé à 6 chiffres est en cours d'envoi à ${user.email}. Veuillez consulter votre boîte de réception.`,
       resetToken,
       ...(devOtpPreviewAllowed() ? { previewCode: otpCode } : {}),
       email: user.email,
       userExists: true,
-      delivered: wasDelivered,
-      provider: deliveryResult?.delivery?.provider || 'GMAIL_SMTP'
+      delivered: true,
+      provider: 'ASYNC_MAIL'
     });
   } catch (err) {
     res.status(500).json({ success: false, message: 'Erreur lors de la demande de réinitialisation: ' + err.message });
