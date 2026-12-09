@@ -514,17 +514,39 @@ class Database {
 
       const aRes = await mysqlDb.query('SELECT * FROM appointments;');
       if (aRes.rows && aRes.rows.length) {
-        this.data.appointments = aRes.rows.map(a => ({
-          ...a,
-          patientId: a.patient_id,
-          patientName: a.patient_name,
-          patientPhone: a.patient_phone,
-          doctorId: a.doctor_id,
-          doctorName: a.doctor_name,
-          ticketNumber: a.ticket_number,
-          createdAt: toIso(a.created_at),
-          dateIso: a.date_iso || a.dateIso || null
-        }));
+        this.data.appointments = aRes.rows.map(a => {
+          const billing = parseJsonSafe(a.billing_details || a.billingDetails, null);
+          return {
+            ...a,
+            ...(billing && typeof billing === 'object' ? {
+              baseFee: billing.baseFee,
+              total: billing.total,
+              partPatient: billing.partPatient,
+              partCnam: billing.partCnam,
+              mode: billing.mode,
+              cnam: billing.cnam,
+              acte: billing.acte,
+              extraActs: billing.extraActs,
+              isFreeControl: billing.isFreeControl,
+              paymentStatus: billing.paymentStatus,
+              statut: billing.statut,
+              paid: billing.paid,
+              validatedBy: billing.validatedBy,
+              validatedRole: billing.validatedRole,
+              completedAt: billing.completedAt,
+              notes: billing.notes || a.notes
+            } : {}),
+            billingDetails: billing,
+            patientId: a.patient_id,
+            patientName: a.patient_name,
+            patientPhone: a.patient_phone,
+            doctorId: a.doctor_id,
+            doctorName: a.doctor_name,
+            ticketNumber: a.ticket_number,
+            createdAt: toIso(a.created_at),
+            dateIso: a.date_iso || a.dateIso || null
+          };
+        });
       }
 
       const qRes = await mysqlDb.query('SELECT * FROM queue;');
@@ -702,7 +724,7 @@ class Database {
         createdAt: toIso(r.created_at)
       }));
 
-      await loadJsonBacked('SELECT * FROM referral_letters ORDER BY created_at DESC;', 'referralLetters', (r, payload) => ({
+      await loadJsonBacked('SELECT * FROM referral_letters;', 'referralLetters', (r, payload) => ({
         ...payload,
         id: r.id,
         fromDoctorId: r.from_doctor_id,
@@ -712,6 +734,9 @@ class Database {
         status: r.status,
         createdAt: toIso(r.created_at)
       }));
+      if (Array.isArray(this.data.referralLetters)) {
+        this.data.referralLetters.sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0));
+      }
 
       try {
         const auditRes = await mysqlDb.query('SELECT * FROM audit_logs ORDER BY timestamp DESC LIMIT 5000;');
@@ -1418,6 +1443,47 @@ class Database {
     }
     this.save();
     this.syncToMysql(collection, 'insert', item);
+    return item;
+  }
+
+  async insertAppointmentAtomic(item) {
+    if (mysqlDb.isMysqlConnected()) {
+      const normalizedDateIso = item.dateIso || item.date_iso || null;
+      try {
+        await mysqlDb.query(
+          `INSERT INTO appointments (id, patient_id, patient_name, patient_phone, doctor_id, doctor_name, specialty, date, date_iso, time, type, fee, ticket_number, status, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
+          [
+            item.id,
+            item.patientId,
+            item.patientName,
+            item.patientPhone || null,
+            item.doctorId,
+            item.doctorName,
+            item.specialty || null,
+            item.date,
+            normalizedDateIso,
+            item.time,
+            item.type || 'PRESENTIEL',
+            item.fee || '70 TND',
+            item.ticketNumber || null,
+            item.status || 'CONFIRMED',
+            toMySqlDate(item.createdAt) || new Date()
+          ]
+        );
+      } catch (err) {
+        if (err && (err.code === 'ER_DUP_ENTRY' || err.errno === 1062)) {
+          const conflictErr = new Error('SLOT_CONFLICT');
+          conflictErr.code = 'SLOT_CONFLICT';
+          throw conflictErr;
+        }
+        throw err;
+      }
+    }
+
+    if (!this.data.appointments) this.data.appointments = [];
+    this.data.appointments.unshift(item);
+    this.save();
     return item;
   }
 

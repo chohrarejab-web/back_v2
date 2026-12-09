@@ -27,6 +27,7 @@ function buildPoolConfig(extra = {}) {
       queueLimit: 0,
       connectTimeout: 15000,
       charset: 'utf8mb4',
+      allowPublicKeyRetrieval: true,
       ...(useSsl ? { ssl: { rejectUnauthorized: false } } : {}),
       ...extra
     };
@@ -42,6 +43,7 @@ function buildPoolConfig(extra = {}) {
     queueLimit: 0,
     connectTimeout: 15000,
     charset: 'utf8mb4',
+    allowPublicKeyRetrieval: true,
     ...(useSsl ? { ssl: { rejectUnauthorized: false } } : {}),
     ...extra
   };
@@ -54,9 +56,7 @@ let isConnected = false;
 let lastError = null;
 
 try {
-  pool = connectionUrl
-    ? mysql.createPool(connectionUrl)
-    : mysql.createPool(poolConfig);
+  pool = mysql.createPool(poolConfig);
 } catch (e) {
   lastError = e.message;
   console.warn('[MySQL] Could not create connection pool:', e.message);
