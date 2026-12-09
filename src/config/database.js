@@ -799,6 +799,14 @@ class Database {
     return mysqlDb.query(text, params);
   }
 
+  async query(text, params) {
+    return mysqlDb.query(text, params);
+  }
+
+  async syncToPostgres(collection, action, item) {
+    return this.syncToMysql(collection, action, item);
+  }
+
   getMysqlStatus() {
     return {
       connected: mysqlDb.isMysqlConnected(),
