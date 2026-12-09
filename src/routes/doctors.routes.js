@@ -763,7 +763,7 @@ router.post('/request', (req, res) => {
     if (fee !== undefined && fee !== null && String(fee).trim() !== '') {
       const digits = String(fee).replace(/\D/g, '');
       if (digits !== '') {
-        cleanFee = Math.min(200, Math.max(0, parseInt(digits, 10)));
+        cleanFee = Math.min(200, Math.max(20, parseInt(digits, 10)));
       }
     }
 
@@ -1048,7 +1048,7 @@ router.post(['/finalize-account', '/finalize'], (req, res) => {
       : '';
     let resolvedFee = rawFeeDigits !== '' ? parseInt(rawFeeDigits, 10) : 70;
     if (resolvedFee > 200) resolvedFee = 200;
-    if (resolvedFee < 0) resolvedFee = 0;
+    if (resolvedFee < 20) resolvedFee = 20;
 
     // 1. Update or Create User Account
     let user = db.findOne('users', u => u.email === normEmail);
@@ -1483,7 +1483,7 @@ router.put('/:id', verifyToken, requireRole('DOCTOR', 'PRATICIEN', 'SECRETAIRE',
       if (digits !== '') {
         let feeNum = parseInt(digits, 10);
         if (feeNum > 200) feeNum = 200;
-        if (feeNum < 0) feeNum = 0;
+        if (feeNum < 20) feeNum = 20;
         updates.fee = `${feeNum} TND`;
       } else {
         updates.fee = '70 TND';
