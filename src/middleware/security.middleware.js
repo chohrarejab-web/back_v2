@@ -139,11 +139,19 @@ class MemoryRateLimiter {
 }
 
 // Pre-configured rate limiters
-const authLimiter = new MemoryRateLimiter({
+const authLimiterInstance = new MemoryRateLimiter({
   windowMs: 15 * 60 * 1000, // 15 minutes
-  max: process.env.NODE_ENV === 'production' ? 25 : 120, // Strict 25/15m in production
+  max: process.env.NODE_ENV === 'production' ? 60 : 200,
   message: 'Trop de tentatives d\'authentification. Veuillez patienter 15 minutes.'
 }).getMiddleware();
+
+const authLimiter = (req, res, next) => {
+  // Never rate-limit read-only session/CSRF checks (GET /me, GET /csrf-token)
+  if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') {
+    return next();
+  }
+  return authLimiterInstance(req, res, next);
+};
 
 const expensiveApiLimiter = new MemoryRateLimiter({
   windowMs: 60 * 1000, // 1 minute
