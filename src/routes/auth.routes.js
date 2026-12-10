@@ -146,6 +146,21 @@ router.post('/register', async (req, res) => {
         vaccines: [],
         createdAt: new Date().toISOString()
       });
+
+      // Seed 1 clean Welcome Notification for the brand-new patient account
+      db.insert('notifications', {
+        id: `notif-welcome-${userUuid}`,
+        space: 'patient',
+        category: 'system',
+        type: 'INFO',
+        patientId: userUuid,
+        userId: userUuid,
+        title: 'Bienvenue sur Maw3idi !',
+        message: 'Votre compte patient est prêt. Réservez votre premier rendez-vous médical en ligne en toute simplicité.',
+        read: false,
+        createdAt: new Date().toISOString(),
+        timeMs: Date.now()
+      });
     }
 
     if (newUser.role === 'DOCTOR') {

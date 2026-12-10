@@ -236,18 +236,55 @@ router.get('/', verifyToken, (req, res) => {
       const pid = patientId || userId;
       const patientUser = (db.data.users || []).find(u => u.uuid === pid || u.id === pid);
       const clearedAtMs = patientUser?.notifsClearedAt ? new Date(patientUser.notifsClearedAt).getTime() : 0;
+      const createdAtRaw = patientUser?.createdAt || patientUser?.created_at || null;
+      const userCreatedAtMs = createdAtRaw ? new Date(createdAtRaw).getTime() : 0;
+      const cutoffMs = Math.max(clearedAtMs, userCreatedAtMs);
+
+      // Doctor IDs this patient actually has appointments with (so they don't get unrelated doctor delay spam)
+      const myDoctorIds = new Set(
+        (db.data.appointments || [])
+          .filter(a => a.patientId === pid || a.bookerId === pid)
+          .map(a => String(a.doctorId || a.doctor_id || ''))
+          .filter(Boolean)
+      );
 
       list = list.filter(n => {
         if (n.patientId && n.patientId !== pid) return false;
         if (n.userId && n.userId !== pid) return false;
-        // If broadcast notification and patient previously cleared history:
-        if (!n.patientId && !n.userId && clearedAtMs > 0) {
+
+        // Broadcast notifications (no explicit patientId/userId)
+        if (!n.patientId && !n.userId) {
+          // Never show notifications created before the user's account existed (or before they cleared history)
           let nMs = n.timeMs;
-          if (!nMs && n.createdAt) nMs = new Date(n.createdAt).getTime();
-          if (nMs && nMs <= clearedAtMs) return false;
+          if (!nMs && (n.createdAt || n.created_at)) nMs = new Date(n.createdAt || n.created_at).getTime();
+          if (cutoffMs > 0 && (!nMs || nMs <= cutoffMs)) return false;
+
+          // Only show doctor delay broadcasts if the patient actually has an appointment with that doctor
+          const isDelayBroadcast = Boolean(n.doctorId) || /retard|تأخير/i.test(String(n.title || ''));
+          if (isDelayBroadcast) {
+            if (!n.doctorId || !myDoctorIds.has(String(n.doctorId))) return false;
+          }
         }
         return true;
       });
+
+      // Guarantee a brand-new account that hasn't cleared history sees 1 clean Welcome notification
+      if (list.length === 0 && clearedAtMs === 0) {
+        const welcomeNotif = {
+          id: `notif-welcome-${pid}`,
+          space: 'patient',
+          category: 'system',
+          type: 'INFO',
+          patientId: pid,
+          userId: pid,
+          title: 'Bienvenue sur Maw3idi !',
+          message: 'Votre compte patient est prêt. Réservez votre premier rendez-vous médical en ligne en toute simplicité.',
+          read: false,
+          createdAt: createdAtRaw || new Date().toISOString(),
+          timeMs: userCreatedAtMs || Date.now()
+        };
+        list = [welcomeNotif];
+      }
     }
 
     const unreadCount = list.reduce((acc, n) => acc + (n.read ? 0 : 1), 0);
