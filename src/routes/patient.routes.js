@@ -71,10 +71,23 @@ router.get('/profile', verifyToken, auditTrail('EHR_READ', req => ({ resource: '
   const documents = db.filter('medicalDocuments', d => d.patientId === patientId);
   const dependents = db.filter('dependents', d => d.patientId === patientId);
 
+  const extractLocal8 = (raw) => {
+    const digits = String(raw || '').replace(/[^0-9]/g, '');
+    const local8 = digits.startsWith('216') ? digits.slice(3) : digits;
+    if (local8.length !== 8) return '';
+    if (/^(\d)\1{7}$/.test(local8) || local8 === '12345678') return '';
+    return local8;
+  };
+  const ownLocal8 = extractLocal8(patientPhone);
+
   const appointments = db.filter('appointments', a => {
     if (a.patientId && a.patientId === patientId) return true;
-    if (cleanPhone && a.patientPhone && a.patientPhone.replace(/[\s+]/g, '').includes(cleanPhone)) return true;
-    if (cleanName && a.patientName && a.patientName.toLowerCase() === cleanName) return true;
+    if (a.bookerId && a.bookerId === patientId) return true;
+    // Allow exact 8-digit phone matching ONLY for unlinked guest bookings (never match by name or substring)
+    if (!a.patientId && !a.bookerId && ownLocal8) {
+      const aptLocal8 = extractLocal8(a.patientPhone);
+      if (aptLocal8 && aptLocal8 === ownLocal8) return true;
+    }
     return false;
   });
   const prescriptions = db.filter('prescriptions', p => p.patientId && p.patientId === patientId);

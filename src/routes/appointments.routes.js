@@ -316,13 +316,23 @@ router.get('/', verifyToken, (req, res) => {
         list = [];
       }
     } else {
-      // Patient can ONLY see their own appointments
-      const ownPhone = (req.user.phone || '').replace(/[\s+]/g, '');
-      list = list.filter(a =>
-        a.patientId === req.user.uuid ||
-        a.bookerId === req.user.uuid ||
-        (ownPhone && a.patientPhone && a.patientPhone.replace(/[\s+]/g, '').includes(ownPhone))
-      );
+      // Patient can ONLY see their own appointments (strict UUID isolation; exact 8-digit phone only for unlinked guest bookings)
+      const extractLocal8 = (raw) => {
+        const digits = String(raw || '').replace(/[^0-9]/g, '');
+        const local8 = digits.startsWith('216') ? digits.slice(3) : digits;
+        if (local8.length !== 8) return '';
+        if (/^(\d)\1{7}$/.test(local8) || local8 === '12345678') return '';
+        return local8;
+      };
+      const ownLocal8 = extractLocal8(req.user.phone);
+      list = list.filter(a => {
+        if (a.patientId === req.user.uuid || a.bookerId === req.user.uuid) return true;
+        if (!a.patientId && !a.bookerId && ownLocal8) {
+          const aptLocal8 = extractLocal8(a.patientPhone);
+          if (aptLocal8 && aptLocal8 === ownLocal8) return true;
+        }
+        return false;
+      });
     }
   }
 
