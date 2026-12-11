@@ -17,7 +17,8 @@ function broadcastNotification(io, {
   doctorName = null,
   patientId = null,
   patientName = null,
-  userId = null
+  userId = null,
+  campaignId = null
 }) {
   const now = new Date();
   const timeMs = Date.now();
@@ -43,7 +44,8 @@ function broadcastNotification(io, {
     doctorName: doctorName || null,
     patientId: patientId || null,
     patientName: patientName || null,
-    userId: userId || null
+    userId: userId || null,
+    campaignId: campaignId || null
   };
 
   if (!db.data.notifications) {

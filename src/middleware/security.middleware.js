@@ -377,6 +377,8 @@ function csrfProtection(req, res, next) {
     '/api/doctors/finalize',
     '/api/praticiens/finalize',
     '/api/payments/webhook',
+    '/api/campaigns/webhooks/resend',
+    '/api/campaigns/track-click',
     '/api/ai/docbot'
   ];
   if (publicExempt.some(p => req.path.startsWith(p) || req.originalUrl.startsWith(p))) {

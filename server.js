@@ -74,6 +74,7 @@ const aiRoutes = require('./src/routes/ai.routes');
 const communicationsRoutes = require('./src/routes/communications.routes');
 const paymentsRoutes = require('./src/routes/payments.routes');
 const { router: notificationsRoutes } = require('./src/routes/notifications.routes');
+const { adminCampaignsRouter, publicCampaignsRouter, startCampaignWorker } = require('./src/routes/campaigns.routes');
 
 const app = express();
 
@@ -151,6 +152,7 @@ const io = new Server(server, {
 });
 app.set('io', io);
 initQueueSocket(io, db);
+startCampaignWorker(io);
 
 // 1. Enterprise Security Headers (Clickjacking, MIME, CSP, Permissions)
 app.use(securityHeaders);
@@ -312,6 +314,8 @@ app.use('/api/reviews', reviewsRoutes);
 app.use('/api/prescriptions', prescriptionsRoutes);
 app.use('/api/patient', patientRoutes);
 app.use('/api/admin', adminRoutes);
+app.use('/api/admin/campaigns', adminCampaignsRouter);
+app.use('/api/campaigns', publicCampaignsRouter);
 app.use('/api/ai', expensiveApiLimiter, aiRoutes);
 app.use('/api/notifications', notificationsRoutes);
 app.use('/api/communications', expensiveApiLimiter, communicationsRoutes);

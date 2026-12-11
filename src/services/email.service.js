@@ -303,7 +303,7 @@ class EmailService {
   /**
    * Deliver email over active provider (SMTP or API), or archive if offline
    */
-  static async deliverEmail({ to, subject, html, text }) {
+  static async deliverEmail({ to, subject, html, text, tags }) {
     const transport = this.getTransporter();
 
     if (transport.provider === 'GMAIL_SMTP' || transport.provider === 'CUSTOM_SMTP') {
@@ -343,7 +343,8 @@ class EmailService {
             from: transport.from,
             to: [to],
             subject: subject,
-            html: html
+            html: html,
+            ...(Array.isArray(tags) && tags.length > 0 ? { tags } : {})
           })
         });
         const json = await res.json();

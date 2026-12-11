@@ -310,3 +310,28 @@ CREATE TABLE IF NOT EXISTS device_tokens (
     INDEX idx_device_tokens_user (user_id),
     INDEX idx_device_tokens_doctor (doctor_id)
 ) ENGINE=InnoDB ROW_FORMAT=DYNAMIC DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+
+CREATE TABLE IF NOT EXISTS campaigns (
+    id VARCHAR(120) PRIMARY KEY,
+    title VARCHAR(255) NOT NULL,
+    message LONGTEXT NOT NULL,
+    channels_json LONGTEXT,
+    target_role VARCHAR(50) DEFAULT 'patients',
+    target_governorate VARCHAR(100) DEFAULT 'all',
+    target_doctor_id VARCHAR(120) DEFAULT 'all',
+    trigger_state VARCHAR(50) DEFAULT 'active',
+    action_url VARCHAR(255) DEFAULT '/patient/dashboard',
+    status VARCHAR(40) DEFAULT 'QUEUED',
+    audience_count INT DEFAULT 0,
+    sent_count INT DEFAULT 0,
+    delivered_count INT DEFAULT 0,
+    opened_count INT DEFAULT 0,
+    clicked_count INT DEFAULT 0,
+    failed_count INT DEFAULT 0,
+    scheduled_at VARCHAR(100),
+    started_at VARCHAR(100),
+    completed_at VARCHAR(100),
+    created_by VARCHAR(120),
+    created_at VARCHAR(100)
+) ENGINE=InnoDB ROW_FORMAT=DYNAMIC DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
