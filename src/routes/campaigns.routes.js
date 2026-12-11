@@ -39,9 +39,13 @@ CREATE TABLE IF NOT EXISTS campaigns (
 ) ENGINE=InnoDB ROW_FORMAT=DYNAMIC DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 `;
 
+function isMySqlReady() {
+  return Boolean(mysqlDb && mysqlDb.pool && (typeof mysqlDb.isMysqlConnected !== 'function' || mysqlDb.isMysqlConnected() || process.env.MYSQL_URL || process.env.DATABASE_URL));
+}
+
 let tableEnsured = false;
 async function ensureTable() {
-  if (tableEnsured || !mysqlDb.isConfigured()) return;
+  if (tableEnsured || !isMySqlReady()) return;
   try {
     await mysqlDb.query(CREATE_TABLE_SQL);
     tableEnsured = true;
@@ -82,7 +86,7 @@ function mapRow(r) {
 }
 
 async function listCampaignsFromStore() {
-  if (mysqlDb.isConfigured()) {
+  if (isMySqlReady()) {
     await ensureTable();
     const { rows } = await mysqlDb.query('SELECT * FROM campaigns ORDER BY created_at DESC LIMIT 50');
     return (rows || []).map(mapRow);
@@ -91,7 +95,7 @@ async function listCampaignsFromStore() {
 }
 
 async function insertCampaign(c) {
-  if (mysqlDb.isConfigured()) {
+  if (isMySqlReady()) {
     await ensureTable();
     await mysqlDb.query(
       `INSERT INTO campaigns
@@ -111,7 +115,7 @@ async function insertCampaign(c) {
 }
 
 async function updateCampaign(id, fields) {
-  if (mysqlDb.isConfigured()) {
+  if (isMySqlReady()) {
     await ensureTable();
     const colMap = {
       status: 'status',
@@ -145,7 +149,7 @@ async function incrementCampaignCounter(id, col) {
   const allowed = { clicked_count: 'clickedCount', opened_count: 'openedCount', failed_count: 'failedCount' };
   const memKey = allowed[col];
   if (!memKey) return;
-  if (mysqlDb.isConfigured()) {
+  if (isMySqlReady()) {
     await ensureTable();
     await mysqlDb.query(`UPDATE campaigns SET ${col} = COALESCE(${col}, 0) + 1 WHERE id = ?`, [id]);
   } else {
@@ -155,7 +159,7 @@ async function incrementCampaignCounter(id, col) {
 }
 
 async function deleteCampaignFromStore(id) {
-  if (mysqlDb.isConfigured()) {
+  if (isMySqlReady()) {
     await ensureTable();
     await mysqlDb.query('DELETE FROM campaigns WHERE id = ?', [id]);
   } else {
