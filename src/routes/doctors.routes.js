@@ -11,6 +11,11 @@ const { persistDataUri } = require('../utils/fileStorage');
 
 function safePersistAsset(value, category) {
   if (!value || typeof value !== 'string') return value || null;
+  // Store signatures & stamps directly as durable data URIs in MySQL LONGTEXT
+  // so they never break on ephemeral Railway container restarts or cross-origin Cloudflare Workers
+  if ((category === 'signatures' || category === 'stamps') && value.startsWith('data:image/')) {
+    return value;
+  }
   if (!value.startsWith('data:')) return value;
   return persistDataUri(value, category);
 }
