@@ -29,6 +29,7 @@ const doctorsListCache = new Map();
 function invalidateDoctorsCache() {
   doctorsListCache.clear();
 }
+global.__invalidateDoctorsCache = invalidateDoctorsCache;
 
 // Automatically clear cached public directory on any write mutation to /api/doctors
 router.use((req, res, next) => {
@@ -44,6 +45,162 @@ function getRequestOrigin(req) {
   return host ? `${proto}://${host}` : '';
 }
 
+const DAY_KEYS_BY_JS_DAY = ['dimanche', 'lundi', 'mardi', 'mercredi', 'jeudi', 'vendredi', 'samedi'];
+const SHORT_DAY_FR = ['Dim.', 'Lun.', 'Mar.', 'Mer.', 'Jeu.', 'Ven.', 'Sam.'];
+const SHORT_DAY_AR = ['الأحد', 'الإثنين', 'الثلاثاء', 'الأربعاء', 'الخميس', 'الجمعة', 'السبت'];
+
+function parseHmToMin(hm) {
+  if (!hm || typeof hm !== 'string' || !/^\d{2}:\d{2}$/.test(hm.trim())) return null;
+  const [h, m] = hm.trim().split(':').map(Number);
+  return (h >= 0 && h <= 23 && m >= 0 && m <= 59) ? h * 60 + m : null;
+}
+
+function minToHm(totalMin) {
+  const h = Math.floor(totalMin / 60);
+  const m = totalMin % 60;
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+}
+
+function computeDoctorLiveAvailability(doc) {
+  const docId = doc?.id || doc?.uuid;
+  const sched = (db.data?.doctorSchedules && docId && db.data.doctorSchedules[docId]) || null;
+  const daysCfg = sched?.days || null;
+
+  // Tunis local time (UTC+1)
+  const nowUtc = new Date();
+  const nowTunis = new Date(nowUtc.getTime() + 60 * 60 * 1000);
+  const todayIso = nowTunis.toISOString().slice(0, 10);
+  const nowMin = nowTunis.getUTCHours() * 60 + nowTunis.getUTCMinutes();
+
+  // Check if all 7 days are explicitly closed (repos / fermé)
+  if (daysCfg && typeof daysCfg === 'object') {
+    const dayVals = Object.values(daysCfg);
+    if (dayVals.length > 0 && dayVals.every((d) => d && d.isOpen === false)) {
+      return {
+        availabilityStatus: 'CLOSED',
+        availabilityLabelFr: 'Cabinet fermé / En repos',
+        availabilityLabelAr: 'العيادة مغلقة / في راحة',
+        nextSlots: [],
+        nextAvailableDateIso: null,
+        nextAvailableIsToday: false
+      };
+    }
+  }
+
+  // Collect active leaves
+  const leavesList = [];
+  if (Array.isArray(sched?.leaves)) leavesList.push(...sched.leaves);
+  if (sched?.leave?.start && sched?.leave?.end) leavesList.push(sched.leave);
+
+  const findLeaveForIso = (iso) =>
+    leavesList.find((l) => l && l.start && l.end && iso >= l.start && iso <= l.end) || null;
+
+  const todayLeave = findLeaveForIso(todayIso);
+  if (todayLeave) {
+    const reason = todayLeave.reason ? ` (${todayLeave.reason})` : '';
+    return {
+      availabilityStatus: 'ON_LEAVE',
+      availabilityLabelFr: `En congé${reason}`,
+      availabilityLabelAr: todayLeave.reason ? `في إجازة (${todayLeave.reason})` : 'الطبيب في إجازة',
+      nextSlots: [],
+      nextAvailableDateIso: null,
+      nextAvailableIsToday: false
+    };
+  }
+
+  // Gather booked & blocked slots for this doctor
+  const bookedByDate = new Map();
+  const appointments = db.data?.appointments || [];
+  for (const apt of appointments) {
+    if (apt.doctorId !== docId) continue;
+    const st = String(apt.status || '').toUpperCase();
+    if (st === 'CANCELLED' || st === 'ANNULE' || st === 'ANNULÉ') continue;
+    const iso = apt.dateIso || apt.date_iso;
+    if (!iso || !apt.time) continue;
+    if (!bookedByDate.has(iso)) bookedByDate.set(iso, new Set());
+    bookedByDate.get(iso).add(String(apt.time).trim());
+  }
+
+  const blockedSlots = db.data?.blockedSlots || [];
+  for (const b of blockedSlots) {
+    if (b.doctorId !== docId) continue;
+    const iso = b.dateIso || b.date;
+    if (!iso || !b.time) continue;
+    if (!bookedByDate.has(iso)) bookedByDate.set(iso, new Set());
+    bookedByDate.get(iso).add(String(b.time).trim());
+  }
+
+  // Search next 7 days for the first day with available slots
+  for (let offset = 0; offset < 7; offset++) {
+    const dObj = new Date(nowTunis.getTime() + offset * 24 * 60 * 60 * 1000);
+    const iso = dObj.toISOString().slice(0, 10);
+    const jsDay = dObj.getUTCDay();
+    const dayKey = DAY_KEYS_BY_JS_DAY[jsDay];
+
+    if (findLeaveForIso(iso)) continue;
+
+    const cfg = daysCfg?.[dayKey] || {
+      isOpen: dayKey !== 'dimanche',
+      matinStart: '08:30',
+      matinEnd: '13:00',
+      pauseStart: '13:00',
+      pauseEnd: '14:00',
+      apremStart: '14:00',
+      apremEnd: '17:30'
+    };
+
+    if (!cfg.isOpen) continue;
+
+    const taken = bookedByDate.get(iso) || new Set();
+    const pauseS = parseHmToMin(cfg.pauseStart);
+    const pauseE = parseHmToMin(cfg.pauseEnd);
+    const generated = [];
+
+    const addRange = (startStr, endStr) => {
+      const s = parseHmToMin(startStr);
+      const e = parseHmToMin(endStr);
+      if (s === null || e === null || e <= s) return;
+      for (let t = s; t < e; t += 30) {
+        if (pauseS !== null && pauseE !== null && t >= pauseS && t < pauseE) continue;
+        if (offset === 0 && t <= nowMin + 15) continue;
+        const hm = minToHm(t);
+        if (!taken.has(hm)) {
+          generated.push(hm);
+          if (generated.length >= 3) return;
+        }
+      }
+    };
+
+    addRange(cfg.matinStart || '08:30', cfg.matinEnd || '13:00');
+    if (generated.length < 3 && cfg.apremStart && cfg.apremEnd) {
+      addRange(cfg.apremStart, cfg.apremEnd);
+    }
+
+    if (generated.length > 0) {
+      const dayNum = dObj.getUTCDate();
+      return {
+        availabilityStatus: 'AVAILABLE',
+        availabilityLabelFr: offset === 0 ? "Dispo aujourd'hui" : `Prochain : ${SHORT_DAY_FR[jsDay]} ${dayNum}`,
+        availabilityLabelAr: offset === 0 ? 'متاح اليوم' : `الأقرب: ${SHORT_DAY_AR[jsDay]} ${dayNum}`,
+        nextSlots: generated.slice(0, 3),
+        nextAvailableDateIso: iso,
+        nextAvailableIsToday: offset === 0,
+        nextAvailableDayLabelFr: offset === 0 ? "Aujourd'hui" : `${SHORT_DAY_FR[jsDay]} ${dayNum}`,
+        nextAvailableDayLabelAr: offset === 0 ? 'اليوم' : `${SHORT_DAY_AR[jsDay]} ${dayNum}`
+      };
+    }
+  }
+
+  return {
+    availabilityStatus: 'FULL',
+    availabilityLabelFr: 'Indisponible / Complet',
+    availabilityLabelAr: 'غير متاح حالياً',
+    nextSlots: [],
+    nextAvailableDateIso: null,
+    nextAvailableIsToday: false
+  };
+}
+
 function toPublicDoctorSummary(doc, origin) {
   const {
     cvFileData, cv_file_data,
@@ -57,7 +214,12 @@ function toPublicDoctorSummary(doc, origin) {
   if (typeof rest.avatar === 'string' && rest.avatar.startsWith('data:image/') && origin) {
     rest.avatar = `${origin}/api/doctors/${encodeURIComponent(doc.id)}/avatar`;
   }
-  return rest;
+
+  const liveAvail = computeDoctorLiveAvailability(doc);
+  return {
+    ...rest,
+    ...liveAvail
+  };
 }
 
 // Multilingual Symptom Taxonomy Mapping (Tunisian Derja + French)

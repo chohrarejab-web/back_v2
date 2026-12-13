@@ -900,6 +900,9 @@ router.put('/schedule/:doctorId', verifyToken, requireRole('DOCTOR', 'PRATICIEN'
     }
 
     const updatedSchedule = db.saveDoctorSchedule(doctorId, schedulePayload);
+    if (typeof global.__invalidateDoctorsCache === 'function') {
+      global.__invalidateDoctorsCache();
+    }
     const io = req.app.get('io');
     if (io) {
       io.emit('schedule:updated', { doctorId, schedule: updatedSchedule });
