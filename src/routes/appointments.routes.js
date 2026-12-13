@@ -858,6 +858,35 @@ router.put('/schedule/:doctorId', verifyToken, requireRole('DOCTOR', 'PRATICIEN'
     }
     const schedulePayload = { ...req.body };
 
+    // Server-side validation of working hours logic (morning 06:00-12:00 start, coherent lunch & afternoon)
+    if (schedulePayload.days && typeof schedulePayload.days === 'object') {
+      const toMin = (t) => {
+        if (!t || typeof t !== 'string' || !/^\d{2}:\d{2}$/.test(t.trim())) return null;
+        const [h, m] = t.trim().split(':').map(Number);
+        return (h >= 0 && h <= 23 && m >= 0 && m <= 59) ? h * 60 + m : null;
+      };
+      for (const [dayKey, d] of Object.entries(schedulePayload.days)) {
+        if (!d || !d.isOpen) continue;
+        const hasPause = Boolean(d.pauseStart && d.pauseEnd);
+        const hasAprem = Boolean(d.apremStart && d.apremEnd);
+        const mStart = toMin(d.matinStart);
+        const mEnd = toMin(d.matinEnd);
+        if (mStart === null || mEnd === null || mStart < 360 || mStart > 720 || mEnd <= mStart + 29 || mEnd > (hasAprem ? 840 : 960)) {
+          return res.status(400).json({ success: false, message: `Horaires matin invalides pour ${dayKey} (début 06:00–12:00, fin > début).` });
+        }
+        const pStart = hasPause ? toMin(d.pauseStart) : null;
+        const pEnd = hasPause ? toMin(d.pauseEnd) : null;
+        if (hasPause && (pStart === null || pEnd === null || pStart < 660 || pStart < mEnd || pEnd <= pStart || pEnd > 990)) {
+          return res.status(400).json({ success: false, message: `Pause déjeuner invalide pour ${dayKey}.` });
+        }
+        const aStart = hasAprem ? toMin(d.apremStart) : null;
+        const aEnd = hasAprem ? toMin(d.apremEnd) : null;
+        if (hasAprem && (aStart === null || aEnd === null || aStart < 720 || aStart > 1140 || aStart < mEnd || (pEnd !== null && aStart < pEnd) || aEnd <= aStart + 29 || aEnd > 1320)) {
+          return res.status(400).json({ success: false, message: `Horaires après-midi invalides pour ${dayKey}.` });
+        }
+      }
+    }
+
     if (schedulePayload.leave) {
       if (schedulePayload.leave.start) schedulePayload.leave.start = normalizeAppointmentDate(schedulePayload.leave.start);
       if (schedulePayload.leave.end) schedulePayload.leave.end = normalizeAppointmentDate(schedulePayload.leave.end);
