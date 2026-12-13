@@ -1495,6 +1495,14 @@ router.put('/:id', verifyToken, requireRole('DOCTOR', 'PRATICIEN', 'SECRETAIRE',
       }
     }
     if (cnam !== undefined) updates.cnam = Boolean(cnam);
+    if (req.body.cnamCode !== undefined || req.body.cnam_code !== undefined) {
+      const codeVal = String(req.body.cnamCode ?? req.body.cnam_code ?? '').trim().slice(0, 64);
+      updates.cnamCode = updates.cnam === false ? '' : codeVal;
+      updates.cnam_code = updates.cnamCode;
+    } else if (updates.cnam === false) {
+      updates.cnamCode = '';
+      updates.cnam_code = '';
+    }
     if (telehealth !== undefined) updates.telehealth = Boolean(telehealth);
     if (avatar !== undefined) {
       const { normalizeImageValue } = require('../utils/avifMigration');

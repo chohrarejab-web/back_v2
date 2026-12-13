@@ -856,14 +856,15 @@ class Database {
       } else if (collection === 'doctors') {
         if (action === 'insert' || action === 'update') {
           await mysqlDb.query(
-            `INSERT INTO doctors (id, uuid, name, title, specialty, city, delegation, address, phone, email, fee, cnam, telehealth, rating, reviews_count, avatar, cv_file_name, cv_file_data, signature, signature_data, stamp, stamp_data, active, account_finalized, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            `INSERT INTO doctors (id, uuid, name, title, specialty, city, delegation, address, phone, email, fee, cnam, cnam_code, telehealth, rating, reviews_count, avatar, cv_file_name, cv_file_data, signature, signature_data, stamp, stamp_data, active, account_finalized, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON DUPLICATE KEY UPDATE
                name = VALUES(name),
                specialty = VALUES(specialty),
                city = VALUES(city),
                fee = VALUES(fee),
                cnam = VALUES(cnam),
+               cnam_code = VALUES(cnam_code),
                avatar = VALUES(avatar),
                cv_file_name = VALUES(cv_file_name),
                cv_file_data = VALUES(cv_file_data),
@@ -888,6 +889,7 @@ class Database {
               item.email,
               item.fee || '70 TND',
               item.cnam !== false ? 1 : 0,
+              item.cnamCode || item.cnam_code || null,
               item.telehealth === true ? 1 : 0,
               Number(item.rating) || 5.0,
               Number(item.reviewsCount) || 0,
