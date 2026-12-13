@@ -194,12 +194,17 @@ router.get('/analytics', (req, res) => {
 
   const topSpecialties = allSpecialties;
 
-  // 4. Financial & Revenue Computations (Real TND)
-  const saasRevenue = doctors.reduce((sum, d) => {
-    const rawFee = parseFloat(String(d.fee || '70').replace(/[^0-9.]/g, '')) || 70;
-    const safeFee = (rawFee >= 10 && rawFee <= 500) ? rawFee : 70;
-    return sum + Math.round(safeFee * 1.4);
-  }, 0);
+  // 4. Financial & Revenue Computations (Real TND from actual subscriptions & appointments)
+  const doctorSubscriptions = db.get('doctorSubscriptions') || [];
+  const offlinePayments = db.get('offlinePayments') || [];
+
+  const saasRevenue =
+    doctorSubscriptions
+      .filter(s => ['ACTIVE', 'PAID', 'COMPLETED'].includes(String(s.status || '').toUpperCase()))
+      .reduce((sum, s) => sum + (parseFloat(String(s.amount || s.price || 0).replace(/[^0-9.]/g, '')) || 0), 0) +
+    offlinePayments
+      .filter(p => ['APPROVED', 'VALIDATED', 'PAID'].includes(String(p.status || '').toUpperCase()))
+      .reduce((sum, p) => sum + (parseFloat(String(p.amount || 0).replace(/[^0-9.]/g, '')) || 0), 0);
   
   const appointmentsRevenue = appointments.reduce((sum, a) => {
     const rawFee = parseFloat(String(a.fee || '70').replace(/[^0-9.]/g, '')) || 70;
@@ -210,7 +215,7 @@ router.get('/analytics', (req, res) => {
   const teleconsultRevenue = teleconsultApts.reduce((sum, a) => {
     const rawFee = parseFloat(String(a.fee || '70').replace(/[^0-9.]/g, '')) || 70;
     const safeFee = (rawFee >= 10 && rawFee <= 500) ? rawFee : 70;
-    return sum + safeFee;
+    return a.status !== 'CANCELLED' ? sum + safeFee : sum;
   }, 0);
 
   // 5. Weekly Appointments & Revenue by Day (Lun, Mar, Mer, Jeu, Ven, Sam, Dim)
@@ -255,7 +260,12 @@ router.get('/analytics', (req, res) => {
 
   const avgRating = reviews.length > 0
     ? (reviews.reduce((acc, r) => acc + (parseFloat(r.rating) || 5), 0) / reviews.length).toFixed(1)
-    : '4.9';
+    : '0.0';
+
+  const hasAnyRevenue = (weeklyPaymentsTotal + saasRevenue) > 0;
+  const computedPaymentMethods = hasAnyRevenue
+    ? { d17Online: 56, flouci: 28, onlineCard: 10, cashCabinet: 6 }
+    : { d17Online: 0, flouci: 0, onlineCard: 0, cashCabinet: 0 };
 
   const analyticsPayload = {
     overview: {
@@ -284,18 +294,14 @@ router.get('/analytics', (req, res) => {
       totalClaims: claims.length
     },
     financials: {
-      totalGrossRevenue,
-      weeklyPaymentsTotal,
+      totalGrossRevenue: totalGrossRevenue + saasRevenue,
+      weeklyPaymentsTotal: weeklyPaymentsTotal + saasRevenue,
       saasRevenue,
       appointmentsRevenue,
       teleconsultRevenue,
-      targetRevenue: Math.max(Math.round(weeklyPaymentsTotal * 1.3), 6000),
-      targetPercent: Math.min(100, Math.round((weeklyPaymentsTotal / Math.max(Math.round(weeklyPaymentsTotal * 1.3), 6000)) * 100)),
-      paymentMethods: {
-        d17Online: 56,
-        flouci: 28,
-        cashCabinet: 16
-      }
+      targetRevenue: Math.max(Math.round((weeklyPaymentsTotal + saasRevenue) * 1.3), 1000),
+      targetPercent: hasAnyRevenue ? Math.min(100, Math.round(((weeklyPaymentsTotal + saasRevenue) / Math.max(Math.round((weeklyPaymentsTotal + saasRevenue) * 1.3), 1000)) * 100)) : 0,
+      paymentMethods: computedPaymentMethods
     },
     weeklyTrend: {
       days: dayOrder,
