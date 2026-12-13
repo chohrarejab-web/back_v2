@@ -1186,16 +1186,16 @@ class Database {
     return removed;
   }
 
-  getDoctorSchedule(doctorId = 'doc-1') {
+  getDoctorSchedule(doctorId) {
+    if (!doctorId) {
+      return getDefaultDoctorSchedule('unknown');
+    }
     if (!this.data.doctorSchedules || typeof this.data.doctorSchedules !== 'object') {
-      this.data.doctorSchedules = { 'doc-1': getDefaultDoctorSchedule('doc-1') };
+      this.data.doctorSchedules = {};
     }
+    // Strict per-doctor isolation: NEVER fall back to another doctor's (e.g. doc-1) live schedule
     if (this.data.doctorSchedules[doctorId]) {
-      return this.data.doctorSchedules[doctorId];
-    }
-    // If doc-1 default exists, return it tailored for requested doctorId
-    if (this.data.doctorSchedules['doc-1']) {
-      return { ...this.data.doctorSchedules['doc-1'], doctorId };
+      return JSON.parse(JSON.stringify(this.data.doctorSchedules[doctorId]));
     }
     return getDefaultDoctorSchedule(doctorId);
   }

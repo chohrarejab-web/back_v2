@@ -840,7 +840,10 @@ router.post('/', optionalToken, async (req, res) => {
 // GET /api/appointments/schedule/:doctorId - Fetch doctor's weekly work schedule
 router.get('/schedule/:doctorId', (req, res) => {
   try {
-    const doctorId = req.params.doctorId || 'doc-1';
+    const doctorId = String(req.params.doctorId || '').trim();
+    if (!doctorId) {
+      return res.status(400).json({ success: false, message: 'Identifiant médecin requis.' });
+    }
     const schedule = db.getDoctorSchedule(doctorId);
     res.json({ success: true, doctorId, schedule });
   } catch (err) {
@@ -851,10 +854,16 @@ router.get('/schedule/:doctorId', (req, res) => {
 // PUT /api/appointments/schedule/:doctorId - Update doctor's weekly work schedule (Staff only)
 router.put('/schedule/:doctorId', verifyToken, requireRole('DOCTOR', 'PRATICIEN', 'SECRETAIRE', 'SECRETARY', 'ADMIN', 'SUPER_ADMIN'), (req, res) => {
   try {
-    const doctorId = req.params.doctorId || 'doc-1';
+    const requestedDoctorId = String(req.params.doctorId || '').trim();
     const role = (req.user?.role || '').toUpperCase();
-    if (role !== 'ADMIN' && role !== 'SUPER_ADMIN' && req.user?.doctorId && req.user.doctorId !== doctorId) {
+    const isAdmin = role === 'ADMIN' || role === 'SUPER_ADMIN';
+    const userDoctorId = req.user?.doctorId || req.user?.doctor_id || null;
+    if (!isAdmin && userDoctorId && requestedDoctorId && String(userDoctorId) !== requestedDoctorId) {
       return res.status(403).json({ success: false, message: 'Accès interdit : vous ne pouvez modifier que votre propre planning.' });
+    }
+    const doctorId = isAdmin ? (requestedDoctorId || userDoctorId) : (userDoctorId || requestedDoctorId);
+    if (!doctorId) {
+      return res.status(400).json({ success: false, message: 'Identifiant médecin requis.' });
     }
     const schedulePayload = { ...req.body };
 
