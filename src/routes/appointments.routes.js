@@ -630,7 +630,7 @@ router.post('/', optionalToken, async (req, res) => {
     // Specialized notification for Patient
     broadcastNotification(io, {
       space: 'patient',
-      patientId: newAppointment.patientId,
+      patientId: newAppointment.patientId || newAppointment.bookerId || null,
       patientName: newAppointment.patientName,
       doctorId: newAppointment.doctorId,
       doctorName: newAppointment.doctorName,
@@ -638,7 +638,7 @@ router.post('/', optionalToken, async (req, res) => {
       title: 'Rendez-vous Confirmé',
       message: `Votre RDV chez ${newAppointment.doctorName} (${newAppointment.specialty}) est confirmé pour ${newAppointment.date} à ${newAppointment.time}.`,
       category: 'rdv',
-      actionUrl: '../Patients_pages/patient-dashboard.html'
+      actionUrl: '/patient/dashboard'
     });
 
     // Specialized notification for Doctor
@@ -1470,7 +1470,7 @@ router.all(['/:id', '/:id/cancel'], verifyToken, (req, res, next) => {
   // Specialized cancellation notification for Patient
   broadcastNotification(io, {
     space: 'patient',
-    patientId: apt.patientId,
+    patientId: apt.patientId || apt.bookerId || null,
     patientName: apt.patientName,
     doctorId: apt.doctorId,
     doctorName: apt.doctorName,
@@ -1478,7 +1478,7 @@ router.all(['/:id', '/:id/cancel'], verifyToken, (req, res, next) => {
     title: 'Rendez-vous Annulé',
     message: `Votre RDV chez ${apt.doctorName} (${apt.time}) a été annulé.`,
     category: 'rdv',
-    actionUrl: '../Patients_pages/patient-dashboard.html'
+    actionUrl: '/patient/dashboard'
   });
 
   // Specialized cancellation notification for Doctor

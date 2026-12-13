@@ -281,10 +281,18 @@ router.post('/send', (req, res) => {
       // Broadcast to universal listener
       io.emit('communication:broadcast', newCommunication);
 
-      // 3. Push real-time notification
+      // 3. Push real-time notification (resolve patientId from phone if missing)
+      let resolvedPatientId = patientId || null;
+      if (!resolvedPatientId && recipientPhone) {
+        const digits = String(recipientPhone).replace(/\D/g, '').slice(-8);
+        if (digits.length >= 8) {
+          const matchedUser = (db.data.users || []).find(u => String(u.phone || '').replace(/\D/g, '').slice(-8) === digits);
+          if (matchedUser) resolvedPatientId = matchedUser.uuid || matchedUser.id || null;
+        }
+      }
       broadcastNotification(io, {
         space: 'patient',
-        patientId: patientId || null,
+        patientId: resolvedPatientId,
         patientName: recipientName,
         doctorId,
         doctorName,
@@ -454,6 +462,17 @@ router.post('/broadcast-delay', (req, res) => {
         title: 'Alertes Retard Diffusées en Temps Réel',
         message: `${sentList.length} notification(s) WhatsApp & SMS transmises aux patients en attente (+${minutes} min).`,
         category: 'cabinet'
+      });
+
+      broadcastNotification(io, {
+        space: 'patient',
+        doctorId,
+        doctorName,
+        icon: '⏱️',
+        title: `Message Cabinet · ${doctorName}`,
+        message: `Le ${doctorName} signale un décalage d'environ +${minutes} min. Merci de votre compréhension.`,
+        category: 'queue',
+        actionUrl: '/patient/dashboard'
       });
     }
 

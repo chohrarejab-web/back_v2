@@ -122,13 +122,62 @@ async function unregisterDeviceToken({ fcmToken, userId }) {
   return true;
 }
 
+function normalizePhoneDigits(val) {
+  return String(val || '').replace(/\D/g, '').slice(-8);
+}
+
+function resolveDoctorActivePatientIds(doctorId) {
+  if (!doctorId) return [];
+  const ids = new Set();
+  const phones = new Set();
+  const appointments = db.data.appointments || [];
+  const queue = db.data.queue || [];
+  const users = db.data.users || [];
+
+  for (const apt of appointments) {
+    if (apt.doctorId !== doctorId) continue;
+    const status = String(apt.status || '').toUpperCase();
+    if (status === 'CANCELLED' || status === 'ANNULE' || status === 'ANNULÉ') continue;
+    if (apt.patientId) ids.add(String(apt.patientId));
+    if (apt.bookerId) ids.add(String(apt.bookerId));
+    if (apt.patientPhone) {
+      const d = normalizePhoneDigits(apt.patientPhone);
+      if (d.length >= 8) phones.add(d);
+    }
+  }
+
+  for (const q of queue) {
+    if (q.doctorId !== doctorId) continue;
+    const stage = String(q.stage || '').toUpperCase();
+    if (stage === 'TERMINE' || stage === 'ANNULE' || stage === 'ABSENT') continue;
+    if (q.patientId) ids.add(String(q.patientId));
+    if (q.userId) ids.add(String(q.userId));
+    if (q.phone) {
+      const d = normalizePhoneDigits(q.phone);
+      if (d.length >= 8) phones.add(d);
+    }
+  }
+
+  if (phones.size > 0) {
+    for (const u of users) {
+      const d = normalizePhoneDigits(u.phone);
+      if (d.length >= 8 && phones.has(d)) {
+        if (u.uuid) ids.add(String(u.uuid));
+        if (u.id) ids.add(String(u.id));
+      }
+    }
+  }
+
+  return Array.from(ids);
+}
+
 async function getTargetTokensForNotification(notif) {
   const { space, doctorId, patientId, userId } = notif || {};
   const pid = patientId || userId || null;
 
   if (mysqlDb.isMysqlConnected()) {
     try {
-      if ((space === 'doctor' || space === 'secretaire') && doctorId) {
+      if ((space === 'doctor' || space === 'secretaire' || space === 'secretary') && doctorId) {
         const res = await mysqlDb.query(
           'SELECT fcm_token FROM device_tokens WHERE doctor_id = ? OR user_id = ?;',
           [doctorId, doctorId]
@@ -139,6 +188,26 @@ async function getTargetTokensForNotification(notif) {
         const res = await mysqlDb.query('SELECT fcm_token FROM device_tokens WHERE user_id = ?;', [pid]);
         return res.rows.map(r => r.fcm_token);
       }
+      if (space === 'patient' && !pid && doctorId) {
+        const activePids = resolveDoctorActivePatientIds(doctorId);
+        if (activePids.length > 0) {
+          const placeholders = activePids.map(() => '?').join(', ');
+          const res = await mysqlDb.query(
+            `SELECT fcm_token FROM device_tokens WHERE user_id IN (${placeholders});`,
+            activePids
+          );
+          return res.rows.map(r => r.fcm_token);
+        }
+        return [];
+      }
+      if (space === 'all') {
+        const res = await mysqlDb.query('SELECT fcm_token FROM device_tokens;');
+        return res.rows.map(r => r.fcm_token);
+      }
+      if (space === 'patient' && !pid && !doctorId) {
+        const res = await mysqlDb.query("SELECT fcm_token FROM device_tokens WHERE role = 'PATIENT';");
+        return res.rows.map(r => r.fcm_token);
+      }
       return [];
     } catch (err) {
       console.warn('[FCM] DB lookup failed, falling back to memory:', err.message);
@@ -146,11 +215,21 @@ async function getTargetTokensForNotification(notif) {
   }
 
   const list = getMemoryTokens();
-  if ((space === 'doctor' || space === 'secretaire') && doctorId) {
+  if ((space === 'doctor' || space === 'secretaire' || space === 'secretary') && doctorId) {
     return list.filter(t => t.doctorId === doctorId || t.userId === doctorId).map(t => t.fcmToken);
   }
   if (space === 'patient' && pid) {
     return list.filter(t => t.userId === pid).map(t => t.fcmToken);
+  }
+  if (space === 'patient' && !pid && doctorId) {
+    const activeSet = new Set(resolveDoctorActivePatientIds(doctorId));
+    return list.filter(t => activeSet.has(String(t.userId))).map(t => t.fcmToken);
+  }
+  if (space === 'all') {
+    return list.map(t => t.fcmToken);
+  }
+  if (space === 'patient' && !pid && !doctorId) {
+    return list.filter(t => String(t.role || '').toUpperCase() === 'PATIENT').map(t => t.fcmToken);
   }
   return [];
 }
@@ -218,7 +297,7 @@ async function sendPushForNotification(notif) {
           priority: 'high',
           ttl: 3600 * 1000,
           notification: {
-            channelId: notif.category === 'queue' || notif.category === 'rdv' ? 'maw2idi_urgent' : 'maw2idi_general',
+            channelId: notif.category === 'queue' || notif.category === 'rdv' ? 'maw3idi_urgent_v2' : 'maw3idi_general_v2',
             sound: 'default',
             defaultSound: true,
             defaultVibrateTimings: true,
@@ -257,6 +336,7 @@ module.exports = {
   registerDeviceToken,
   unregisterDeviceToken,
   sendPushForNotification,
+  resolveDoctorActivePatientIds,
   initFirebaseAdmin,
   getPushStatus
 };

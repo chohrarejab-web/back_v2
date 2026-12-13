@@ -43,6 +43,7 @@ function toPublicDoctorSummary(doc, origin) {
   const {
     cvFileData, cv_file_data,
     signature, signatureData, signature_data,
+    stamp, stampData, stamp_data,
     passwordHash, password_hash,
     ...rest
   } = doc;
@@ -923,6 +924,8 @@ router.post(['/finalize-account', '/finalize'], (req, res) => {
     const cvFileData = safePersistAsset(req.body.cvFileData, 'cv');
     const signature = safePersistAsset(req.body.signature || req.body.signatureData, 'signatures');
     const signatureData = signature;
+    const stamp = safePersistAsset(req.body.stamp || req.body.stampData, 'stamps');
+    const stampData = stamp;
 
     if (!email || !email.includes('@')) {
       return res.status(400).json({ success: false, message: 'Adresse email valide requise pour finaliser le compte.' });
@@ -1103,6 +1106,8 @@ router.post(['/finalize-account', '/finalize'], (req, res) => {
         cvFileData: cvFileData || doctor.cvFileData || '',
         signature: signature || signatureData || req.body.signature || req.body.signatureData || doctor.signature || doctor.signatureData || '',
         signatureData: signatureData || signature || req.body.signatureData || req.body.signature || doctor.signatureData || doctor.signature || '',
+        stamp: stamp || stampData || req.body.stamp || req.body.stampData || doctor.stamp || doctor.stampData || '',
+        stampData: stampData || stamp || req.body.stampData || req.body.stamp || doctor.stampData || doctor.stamp || '',
         address: address || doctor.address,
         city: city || doctor.city,
         phone: phone || doctor.phone,
@@ -1515,6 +1520,11 @@ router.put('/:id', verifyToken, requireRole('DOCTOR', 'PRATICIEN', 'SECRETAIRE',
       const sigVal = safePersistAsset(req.body.signature || req.body.signatureData || null, 'signatures');
       updates.signature = sigVal;
       updates.signatureData = sigVal;
+    }
+    if (req.body.stamp !== undefined || req.body.stampData !== undefined) {
+      const stampVal = safePersistAsset(req.body.stamp || req.body.stampData || null, 'stamps');
+      updates.stamp = stampVal;
+      updates.stampData = stampVal;
     }
     if (presentation !== undefined) {
       updates.presentation = String(presentation).trim();

@@ -157,6 +157,26 @@ async function initSchema() {
   const conn = await mysql.createConnection(connConfig);
   try {
     await conn.query(sql);
+
+    // Safe idempotent column migrations for existing databases (stamp / stamp_data)
+    const stampMigrations = [
+      { table: 'doctors', column: 'stamp', def: 'LONGTEXT AFTER signature_data' },
+      { table: 'doctors', column: 'stamp_data', def: 'LONGTEXT AFTER stamp' },
+      { table: 'praticien_requests', column: 'stamp', def: 'LONGTEXT AFTER signature_data' },
+      { table: 'praticien_requests', column: 'stamp_data', def: 'LONGTEXT AFTER stamp' },
+      { table: 'users', column: 'stamp', def: 'LONGTEXT AFTER signature_data' },
+      { table: 'users', column: 'stamp_data', def: 'LONGTEXT AFTER stamp' }
+    ];
+    for (const mig of stampMigrations) {
+      const [cols] = await conn.query(
+        'SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ?;',
+        [mig.table, mig.column]
+      );
+      if (!cols || cols.length === 0) {
+        await conn.query(`ALTER TABLE \`${mig.table}\` ADD COLUMN \`${mig.column}\` ${mig.def};`);
+        console.log(`✅ [MySQL] Added column ${mig.table}.${mig.column}`);
+      }
+    }
   } finally {
     await conn.end();
   }

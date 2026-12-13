@@ -63,9 +63,25 @@ function broadcastNotification(io, {
       const pid = patientId || userId;
       io.to(`patient:${pid}`).to('admin').emit('notif:new', newNotif);
       io.to(`patient:${pid}`).to('admin').emit('notif:broadcast', newNotif);
-    } else if (space === 'secretaire' && doctorId) {
+    } else if (space === 'patient' && doctorId) {
+      // Doctor-scoped patient alert (delay, queue update, cabinet broadcast): deliver to every active patient of this doctor
+      const activePids = pushService.resolveDoctorActivePatientIds(doctorId);
+      if (activePids.length > 0) {
+        let emitter = io.to('admin');
+        for (const pid of activePids) {
+          emitter = emitter.to(`patient:${pid}`);
+        }
+        emitter.emit('notif:new', newNotif);
+        emitter.emit('notif:broadcast', newNotif);
+      } else {
+        io.to('admin').emit('notif:new', newNotif);
+      }
+    } else if ((space === 'secretaire' || space === 'secretary') && doctorId) {
       io.to(`doctor:${doctorId}`).to(`secretaire:${doctorId}`).to('admin').emit('notif:new', newNotif);
       io.to(`doctor:${doctorId}`).to(`secretaire:${doctorId}`).to('admin').emit('notif:broadcast', newNotif);
+    } else if (space === 'all' || space === 'public') {
+      io.emit('notif:new', newNotif);
+      io.emit('notif:broadcast', newNotif);
     } else {
       io.to('admin').emit('notif:new', newNotif);
     }

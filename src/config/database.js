@@ -486,6 +486,8 @@ class Database {
           cvFileData: d.cv_file_data || d.cvFileData || null,
           signature: d.signature || d.signature_data || d.signatureData || null,
           signatureData: d.signature_data || d.signature || d.signatureData || null,
+          stamp: d.stamp || d.stamp_data || d.stampData || null,
+          stampData: d.stamp_data || d.stamp || d.stampData || null,
           specialtyFr: d.specialty_fr || d.specialty,
           specialtyAr: d.specialty_ar,
           specialtyId: d.specialty_id,
@@ -575,6 +577,8 @@ class Database {
           cvFileData: p.cv_file_data || null,
           signature: p.signature || p.signature_data || p.signatureData || null,
           signatureData: p.signature_data || p.signature || p.signatureData || null,
+          stamp: p.stamp || p.stamp_data || p.stampData || null,
+          stampData: p.stamp_data || p.stamp || p.stampData || null,
           avatar: p.avatar || null,
           doctorId: p.doctor_id || null,
           accountFinalized: Boolean(p.account_finalized || p.accountFinalized),
@@ -852,8 +856,8 @@ class Database {
       } else if (collection === 'doctors') {
         if (action === 'insert' || action === 'update') {
           await mysqlDb.query(
-            `INSERT INTO doctors (id, uuid, name, title, specialty, city, delegation, address, phone, email, fee, cnam, telehealth, rating, reviews_count, avatar, cv_file_name, cv_file_data, signature, signature_data, active, account_finalized, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            `INSERT INTO doctors (id, uuid, name, title, specialty, city, delegation, address, phone, email, fee, cnam, telehealth, rating, reviews_count, avatar, cv_file_name, cv_file_data, signature, signature_data, stamp, stamp_data, active, account_finalized, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON DUPLICATE KEY UPDATE
                name = VALUES(name),
                specialty = VALUES(specialty),
@@ -865,6 +869,8 @@ class Database {
                cv_file_data = VALUES(cv_file_data),
                signature = VALUES(signature),
                signature_data = VALUES(signature_data),
+               stamp = VALUES(stamp),
+               stamp_data = VALUES(stamp_data),
                rating = VALUES(rating),
                reviews_count = VALUES(reviews_count),
                active = VALUES(active),
@@ -890,6 +896,8 @@ class Database {
               item.cvFileData || item.cv_file_data || null,
               item.signature || item.signatureData || null,
               item.signatureData || item.signature || null,
+              item.stamp || item.stampData || null,
+              item.stampData || item.stamp || null,
               (item.active !== false && item.accountFinalized !== false) ? 1 : 0,
               item.accountFinalized === true ? 1 : 0,
               toMySqlDate(item.createdAt) || new Date()
@@ -957,14 +965,16 @@ class Database {
       } else if (collection === 'praticienRequests') {
         if (action === 'insert' || action === 'update') {
           await mysqlDb.query(
-            `INSERT INTO praticien_requests (id, uuid, name, firstname, lastname, email, phone, postal, objet, spec, specialty_id, city, delegation, address, ordre, cnam, cv_file_name, cv_file_data, signature, signature_data, avatar, fee, date, status, doctor_id, account_finalized, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            `INSERT INTO praticien_requests (id, uuid, name, firstname, lastname, email, phone, postal, objet, spec, specialty_id, city, delegation, address, ordre, cnam, cv_file_name, cv_file_data, signature, signature_data, stamp, stamp_data, avatar, fee, date, status, doctor_id, account_finalized, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON DUPLICATE KEY UPDATE
                status = VALUES(status),
                cv_file_name = VALUES(cv_file_name),
                cv_file_data = VALUES(cv_file_data),
                signature = VALUES(signature),
                signature_data = VALUES(signature_data),
+               stamp = VALUES(stamp),
+               stamp_data = VALUES(stamp_data),
                avatar = VALUES(avatar),
                doctor_id = VALUES(doctor_id),
                account_finalized = VALUES(account_finalized);`,
@@ -989,6 +999,8 @@ class Database {
               item.cvFileData || item.cv_file_data || null,
               item.signature || item.signatureData || null,
               item.signatureData || item.signature || null,
+              item.stamp || item.stampData || null,
+              item.stampData || item.stamp || null,
               item.avatar || null,
               item.fee || '70 TND',
               item.date || null,

@@ -214,8 +214,8 @@ router.post('/delay', verifyToken, requireRole('DOCTOR', 'PRATICIEN', 'SECRETAIR
     message: val > 0 
       ? `${docDisplayName} a signalé un retard temporaire estimé à +${val} min.` 
       : `${docDisplayName} fonctionne à l'heure exacte. Aucun retard.`,
-    category: 'cabinet',
-    actionUrl: '../Patients_pages/patient-dashboard.html'
+    category: 'queue',
+    actionUrl: '/patient/dashboard'
   });
 
   broadcastNotification(io, {
@@ -295,11 +295,14 @@ router.post('/call-next', verifyToken, requireRole('DOCTOR', 'PRATICIEN', 'SECRE
 
   broadcastNotification(io, {
     space: 'patient',
+    doctorId: doctorId || nextPatient.doctorId || null,
+    patientId: nextPatient.patientId || nextPatient.userId || null,
+    patientName: nextPatient.patient || nextPatient.patientName || null,
     icon: '📢',
     title: 'Votre Tour en Consultation',
     message: `Patient ${nextPatient.patient} (${nextPatient.ticket}), veuillez vous présenter en salle de consultation.`,
-    category: 'cabinet',
-    actionUrl: '../Patients_pages/patient-dashboard.html'
+    category: 'queue',
+    actionUrl: '/patient/dashboard'
   });
 
   res.json({
@@ -313,16 +316,27 @@ router.post('/call-next', verifyToken, requireRole('DOCTOR', 'PRATICIEN', 'SECRE
 // POST /api/queue/notify - Doctor notifies patient directly (Staff only)
 router.post('/notify', verifyToken, requireRole('DOCTOR', 'PRATICIEN', 'SECRETAIRE', 'SECRETARY', 'ADMIN', 'SUPER_ADMIN'), (req, res) => {
   try {
-    const { patientName, phone, message, title = 'Notification Cabinet', category = 'cabinet' } = req.body;
+    const { patientId: bodyPatientId, doctorId: bodyDoctorId, patientName, phone, message, title = 'Notification Cabinet', category = 'queue' } = req.body;
     const io = req.app.get('io');
+    let resolvedPid = bodyPatientId || null;
+    if (!resolvedPid && phone) {
+      const digits = String(phone).replace(/\D/g, '').slice(-8);
+      if (digits.length >= 8) {
+        const matchedUser = (db.data.users || []).find(u => String(u.phone || '').replace(/\D/g, '').slice(-8) === digits);
+        if (matchedUser) resolvedPid = matchedUser.uuid || matchedUser.id || null;
+      }
+    }
 
     broadcastNotification(io, {
       space: 'patient',
+      doctorId: bodyDoctorId || req.user?.doctorId || null,
+      patientId: resolvedPid,
+      patientName: patientName || null,
       icon: '💬',
       title,
-      message: message || `Message du Dr. Selim Ben Ali pour ${patientName || 'le patient'}.`,
+      message: message || `Message du cabinet pour ${patientName || 'le patient'}.`,
       category,
-      actionUrl: '../Patients_pages/patient-dashboard.html'
+      actionUrl: '/patient/dashboard'
     });
 
     res.json({
