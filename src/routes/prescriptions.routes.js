@@ -5,8 +5,32 @@ const { verifyToken, requireRole } = require('../middleware/auth');
 const { auditTrail } = require('../middleware/security.middleware');
 const { validateBody } = require('../middleware/validate.middleware');
 const { broadcastNotification } = require('./notifications.routes');
+const EmailService = require('../services/email.service');
 
 const router = express.Router();
+
+function normalizePhoneDigits(phone) {
+  if (!phone) return '';
+  let digits = String(phone).replace(/\D/g, '');
+  if (digits.startsWith('00216')) digits = digits.slice(5);
+  else if (digits.startsWith('216') && digits.length > 8) digits = digits.slice(3);
+  return digits;
+}
+
+function findPatientAccount({ phone, email }) {
+  const users = db.get('users') || [];
+  const targetPhone = normalizePhoneDigits(phone);
+  const targetEmail = String(email || '').trim().toLowerCase();
+  if (!targetPhone && !targetEmail) return null;
+
+  return users.find((u) => {
+    const uEmail = String(u.email || '').trim().toLowerCase();
+    const uPhone = normalizePhoneDigits(u.phone);
+    if (targetEmail && uEmail && uEmail === targetEmail) return true;
+    if (targetPhone && targetPhone.length >= 8 && uPhone && uPhone === targetPhone) return true;
+    return false;
+  }) || null;
+}
 
 // GET /api/prescriptions (Requires auth + strict owner/role isolation, INPDP Audited)
 router.get('/', verifyToken, auditTrail('PRESCRIPTION_QUERY', req => ({ resource: 'PRESCRIPTION', resourceId: req.query.patientId || req.user?.uuid || 'ALL' })), (req, res) => {
@@ -21,8 +45,27 @@ router.get('/', verifyToken, auditTrail('PRESCRIPTION_QUERY', req => ({ resource
       if (req.user.doctorId) items = items.filter(p => p.doctorId === req.user.doctorId);
       if (patientId) items = items.filter(p => p.patientId === patientId);
     } else {
-      // Patient can ONLY view their own prescriptions
-      items = items.filter(p => p.patientId === req.user.uuid);
+      // Patient views their own prescriptions + auto-claims pending prescriptions matching phone/email
+      const currentUser = db.findOne('users', u => u.uuid === req.user.uuid || u.id === req.user.uuid);
+      const myPhone = normalizePhoneDigits(currentUser?.phone);
+      const myEmail = String(currentUser?.email || req.user?.email || '').trim().toLowerCase();
+
+      items = items.filter((p) => {
+        if (p.patientId === req.user.uuid) return true;
+        const pPhone = normalizePhoneDigits(p.patientPhone);
+        const pEmail = String(p.patientEmail || '').trim().toLowerCase();
+        const phoneMatch = Boolean(myPhone && myPhone.length >= 8 && pPhone && pPhone === myPhone);
+        const emailMatch = Boolean(myEmail && pEmail && pEmail === myEmail);
+        if (phoneMatch || emailMatch) {
+          // Auto-claim pending prescription into this patient's account
+          if (!p.patientId || p.patientId === 'pending-claim') {
+            p.patientId = req.user.uuid;
+            db.update('prescriptions', item => item.id === p.id, { patientId: req.user.uuid });
+          }
+          return true;
+        }
+        return false;
+      });
     }
   } else {
     if (patientId) items = items.filter(p => p.patientId === patientId);
@@ -102,14 +145,17 @@ router.post(
     }
 
     const io = req.app.get('io');
-    if (io) {
+    if (io && newPrescription.patientId && newPrescription.patientId !== 'pending-claim') {
       broadcastNotification(io, {
         space: 'patient',
+        patientId: newPrescription.patientId,
+        patientName: newPrescription.patientName,
+        doctorId: newPrescription.doctorId,
         category: 'ordonnance',
         icon: '💊',
         title: 'Nouvelle Ordonnance Électronique',
         message: `${newPrescription.doctorName} a mis en ligne votre ordonnance certifiée (${newPrescription.drugs.length} médicament(s)).`,
-        actionUrl: '../Patients_pages/patient-dashboard.html'
+        actionUrl: '/patient/dashboard?tab=ordonnances'
       });
     }
 
@@ -122,6 +168,200 @@ router.post(
     res.status(500).json({ success: false, message: 'Erreur création ordonnance: ' + err.message });
   }
 });
+
+// GET /api/prescriptions/lookup-patient - Check if a patient has a Maw3idi account by phone or email
+router.get(
+  '/lookup-patient',
+  verifyToken,
+  requireRole('DOCTOR', 'PRATICIEN', 'SECRETAIRE', 'SECRETARY', 'ADMIN', 'SUPER_ADMIN'),
+  (req, res) => {
+    try {
+      const q = String(req.query.query || '').trim();
+      const phone = req.query.phone || (q.includes('@') ? '' : q);
+      const email = req.query.email || (q.includes('@') ? q : '');
+
+      const matched = findPatientAccount({ phone, email });
+      if (!matched) {
+        return res.json({ success: true, found: false, patient: null });
+      }
+      return res.json({
+        success: true,
+        found: true,
+        patient: {
+          uuid: matched.uuid || matched.id,
+          name: matched.name || 'Patient Maw3idi',
+          email: matched.email || '',
+          phone: matched.phone || ''
+        }
+      });
+    } catch (err) {
+      res.status(500).json({ success: false, message: err.message });
+    }
+  }
+);
+
+// POST /api/prescriptions/send-to-patient - Save & deliver prescription via Account, WhatsApp link, Email, or Desk QR
+router.post(
+  '/send-to-patient',
+  verifyToken,
+  requireRole('DOCTOR', 'PRATICIEN', 'ADMIN', 'SUPER_ADMIN'),
+  validateBody({
+    drugs: { type: 'array', required: true, minLen: 1, maxLen: 30 }
+  }),
+  auditTrail('PRESCRIPTION_SEND', req => ({ resource: 'PRESCRIPTION', resourceId: req.body?.id || 'new' })),
+  async (req, res) => {
+    try {
+      const {
+        id,
+        qrHash,
+        patientId,
+        patientName = 'Patient',
+        patientAge = '',
+        patientPhone = '',
+        patientEmail = '',
+        doctorId = req.user?.doctorId || 'doc-1',
+        doctorName = 'Dr. Praticien',
+        specialty = '',
+        orderNumber = '',
+        cnamCode = '',
+        cabinetAddress = '',
+        cabinetPhone = '',
+        medicalAdvice = '',
+        date = new Date().toISOString().split('T')[0],
+        drugs = [],
+        deliveryChannel = 'auto', // 'auto' | 'account' | 'whatsapp' | 'email' | 'qr'
+        clientOrigin = 'https://frontend.chohrarejab.workers.dev'
+      } = req.body;
+
+      if (!drugs.length) {
+        return res.status(400).json({ success: false, message: 'La prescription doit contenir au moins un médicament.' });
+      }
+
+      const matchedAccount = findPatientAccount({ phone: patientPhone, email: patientEmail });
+      const resolvedPatientId = matchedAccount
+        ? (matchedAccount.uuid || matchedAccount.id)
+        : (patientId && patientId !== 'usr-4410' ? patientId : 'pending-claim');
+
+      const timestamp = Date.now();
+      const rawData = `${resolvedPatientId}|${doctorId}|${timestamp}|${JSON.stringify(drugs)}`;
+      const finalHash = qrHash || ('sha256-' + crypto.createHash('sha256').update(rawData).digest('hex').substring(0, 24));
+      const finalId = id || `ord-${timestamp}`;
+
+      const cleanPhoneDigits = normalizePhoneDigits(patientPhone || matchedAccount?.phone);
+      const cleanEmail = String(patientEmail || matchedAccount?.email || '').trim().toLowerCase();
+
+      const newPrescription = {
+        id: finalId,
+        patientId: resolvedPatientId,
+        patientName: patientName || matchedAccount?.name || 'Patient',
+        patientAge,
+        patientPhone: cleanPhoneDigits ? `+216${cleanPhoneDigits}` : '',
+        patientEmail: cleanEmail,
+        doctorId,
+        doctorName,
+        specialty,
+        orderNumber,
+        cnamCode,
+        cabinetAddress,
+        cabinetPhone,
+        medicalAdvice,
+        drugs,
+        date,
+        qrHash: finalHash,
+        status: 'ACTIVE',
+        deliveryChannel,
+        createdAt: new Date().toISOString()
+      };
+
+      const existing = db.findOne('prescriptions', item => item.id === finalId || item.qrHash === finalHash);
+      if (existing) {
+        db.update('prescriptions', item => item.id === finalId || item.qrHash === finalHash, newPrescription);
+      } else {
+        db.insert('prescriptions', newPrescription);
+      }
+
+      const baseOrigin = String(clientOrigin || 'https://frontend.chohrarejab.workers.dev').replace(/\/$/, '');
+      const verifyUrl = `${baseOrigin}/verify/prescription/${encodeURIComponent(finalHash)}`;
+
+      // 1. If patient has a Maw3idi account, send targeted in-app + push notification
+      const io = req.app.get('io');
+      let notifiedAccount = false;
+      if (matchedAccount && io) {
+        broadcastNotification(io, {
+          space: 'patient',
+          patientId: resolvedPatientId,
+          patientName: newPrescription.patientName,
+          doctorId,
+          category: 'ordonnance',
+          icon: '💊',
+          title: 'Nouvelle Ordonnance Électronique',
+          message: `${doctorName} vous a envoyé votre ordonnance certifiée (${drugs.length} médicament(s)).`,
+          actionUrl: '/patient/dashboard?tab=ordonnances'
+        });
+        notifiedAccount = true;
+      }
+
+      // 2. Build pre-filled WhatsApp delivery link (for Tunisia +216)
+      const waText = `Bonjour ${newPrescription.patientName},\n\nVoici votre ordonnance électronique certifiée délivrée par ${doctorName} (${date}) :\n${verifyUrl}\n\nVous pouvez la présenter directement en pharmacie (QR Code certifié Maw3idi).`;
+      const whatsappUrl = cleanPhoneDigits
+        ? `https://wa.me/216${cleanPhoneDigits}?text=${encodeURIComponent(waText)}`
+        : `https://wa.me/?text=${encodeURIComponent(waText)}`;
+
+      // 3. Send Email if requested (deliveryChannel === 'email') and an email address is provided
+      let emailSent = false;
+      if (deliveryChannel === 'email' && cleanEmail) {
+        try {
+          const safeDoc = EmailService.escapeHtml(doctorName);
+          const safePatient = EmailService.escapeHtml(newPrescription.patientName);
+          const safeDate = EmailService.escapeHtml(date);
+          const safeUrl = EmailService.escapeHtml(verifyUrl);
+          const html = `
+            <div style="font-family: 'Segoe UI', Arial, sans-serif; max-width: 600px; margin: 0 auto; background: #ffffff; border: 1px solid #e2e8f0; border-radius: 16px; overflow: hidden;">
+              <div style="background: linear-gradient(135deg, #00A896, #0284c7); padding: 24px; color: #ffffff;">
+                <h2 style="margin: 0; font-size: 20px;">💊 Votre Ordonnance Électronique Maw3idi</h2>
+                <p style="margin: 6px 0 0; opacity: 0.9; font-size: 13px;">Délivrée par ${safeDoc} · ${safeDate}</p>
+              </div>
+              <div style="padding: 24px; color: #1e293b; font-size: 14px; line-height: 1.6;">
+                <p>Bonjour <strong>${safePatient}</strong>,</p>
+                <p><strong>${safeDoc}</strong> vous a transmis votre ordonnance électronique certifiée (${drugs.length} médicament(s)).</p>
+                <div style="text-align: center; margin: 24px 0;">
+                  <a href="${safeUrl}" style="display: inline-block; background: #00A896; color: #ffffff; text-decoration: none; font-weight: 700; padding: 12px 24px; border-radius: 12px;">
+                    Consulter &amp; Télécharger mon Ordonnance
+                  </a>
+                </div>
+                <p style="font-size: 12px; color: #64748b;">Code de vérification pharmacie : <strong>${EmailService.escapeHtml(finalId)}</strong><br/>Lien direct : ${safeUrl}</p>
+              </div>
+            </div>`;
+          await EmailService.deliverEmail({
+            to: cleanEmail,
+            subject: `Votre Ordonnance Électronique — ${doctorName}`,
+            html,
+            text: waText,
+            tags: ['prescription', 'patient-delivery']
+          });
+          emailSent = true;
+        } catch (emailErr) {
+          console.warn('[Prescriptions] Email send note:', emailErr.message);
+        }
+      }
+
+      res.status(201).json({
+        success: true,
+        accountFound: Boolean(matchedAccount),
+        notifiedAccount,
+        emailSent,
+        matchedPatient: matchedAccount
+          ? { uuid: matchedAccount.uuid || matchedAccount.id, name: matchedAccount.name, email: matchedAccount.email, phone: matchedAccount.phone }
+          : null,
+        verifyUrl,
+        whatsappUrl,
+        data: newPrescription
+      });
+    } catch (err) {
+      res.status(500).json({ success: false, message: 'Erreur envoi ordonnance: ' + err.message });
+    }
+  }
+);
 
 // GET /api/prescriptions/verify/:hash - Pharmacist QR & Public Verification (INPDP Audited)
 router.get('/verify/:hash', auditTrail('QR_VERIFICATION', req => ({ resource: 'PRESCRIPTION_HASH', resourceId: req.params.hash })), (req, res) => {
