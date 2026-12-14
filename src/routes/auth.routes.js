@@ -436,9 +436,19 @@ router.post('/login', async (req, res) => {
       }
     }
 
+    const isSec = ['SECRETAIRE', 'SECRETARY'].includes(String(user.role || '').toUpperCase());
+    if (isSec && String(user.accountStatus || user.account_status || 'ACTIVE').toUpperCase() === 'SUSPENDED') {
+      return res.status(403).json({
+        success: false,
+        message: 'Votre compte secrétariat est actuellement suspendu par le médecin.'
+      });
+    }
+
+    const hasDocScope = isDoc || isSec;
+    const resolvedDocId = hasDocScope ? (user.doctorId || user.doctor_id || doctorRecord?.id || null) : null;
     const token = generateToken({
       ...user,
-      doctorId: isDoc ? (user.doctorId || doctorRecord?.id || null) : null
+      doctorId: resolvedDocId
     });
 
     res.cookie('sahatn_auth_token', token, SESSION_COOKIE_OPTS());
@@ -453,9 +463,11 @@ router.post('/login', async (req, res) => {
       name: isDoc ? (doctorRecord?.name || user.name) : user.name,
       role: user.role,
       phone: user.phone || (isDoc ? doctorRecord?.phone : '') || '',
-      doctorId: isDoc ? (user.doctorId || doctorRecord?.id || null) : null,
+      doctorId: resolvedDocId,
       specialty: isDoc ? (user.specialty || doctorRecord?.specialtyFr || doctorRecord?.specialty || '') : '',
-      avatar: user.avatar || (isDoc ? doctorRecord?.avatar : '') || ''
+      avatar: user.avatar || (isDoc ? doctorRecord?.avatar : '') || '',
+      accountStatus: user.accountStatus || user.account_status || 'ACTIVE',
+      secretaryPermissions: isSec ? (user.secretaryPermissions || user.secretary_permissions || { agenda: true, retard: true, caisse: true, whatsapp: true, cabinet: false }) : null
     };
 
     res.json({
@@ -509,6 +521,8 @@ router.get('/me', verifyToken, (req, res) => {
   // Look up doctor record ONLY if user is a DOCTOR
   let doctorRecord = null;
   const isDoc = (user.role === 'DOCTOR' || user.role === 'PRATICIEN');
+  const isSec = (user.role === 'SECRETAIRE' || user.role === 'SECRETARY');
+  const hasDocScope = isDoc || isSec;
   if (isDoc) {
     doctorRecord = db.findOne('doctors', d => 
       (user.doctorId && (d.id === user.doctorId || d.uuid === user.doctorId)) ||
@@ -534,14 +548,16 @@ router.get('/me', verifyToken, (req, res) => {
       email: user.email,
       name: isDoc ? (doctorRecord?.name || user.name) : user.name,
       role: user.role,
-      doctorId: isDoc ? (user.doctorId || user.doctor_id || doctorRecord?.id || null) : null,
+      doctorId: hasDocScope ? (user.doctorId || user.doctor_id || doctorRecord?.id || null) : null,
       specialty: isDoc ? (user.specialty || doctorRecord?.specialtyFr || doctorRecord?.specialty || '') : '',
       phone: user.phone || (isDoc ? doctorRecord?.phone : '') || '',
       avatar: user.avatar || (isDoc ? doctorRecord?.avatar : '') || '',
       address: user.address || (isDoc ? doctorRecord?.address : '') || '',
       city: user.city || (isDoc ? doctorRecord?.city : '') || '',
       birthDate: user.birthDate || '',
-      gender: user.gender || ''
+      gender: user.gender || '',
+      accountStatus: user.accountStatus || user.account_status || 'ACTIVE',
+      secretaryPermissions: isSec ? (user.secretaryPermissions || user.secretary_permissions || { agenda: true, retard: true, caisse: true, whatsapp: true, cabinet: false }) : null
     }
   });
 });

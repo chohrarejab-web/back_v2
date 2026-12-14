@@ -165,7 +165,9 @@ async function initSchema() {
       { table: 'praticien_requests', column: 'stamp', def: 'LONGTEXT AFTER signature_data' },
       { table: 'praticien_requests', column: 'stamp_data', def: 'LONGTEXT AFTER stamp' },
       { table: 'users', column: 'stamp', def: 'LONGTEXT AFTER signature_data' },
-      { table: 'users', column: 'stamp_data', def: 'LONGTEXT AFTER stamp' }
+      { table: 'users', column: 'stamp_data', def: 'LONGTEXT AFTER stamp' },
+      { table: 'users', column: 'secretary_permissions', def: 'TEXT NULL' },
+      { table: 'users', column: 'account_status', def: "VARCHAR(20) NOT NULL DEFAULT 'ACTIVE'" }
     ];
     for (const mig of stampMigrations) {
       const [cols] = await conn.query(

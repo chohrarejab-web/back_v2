@@ -92,6 +92,20 @@ function verifyToken(req, res, next) {
   // 2. Cryptographic signature and algorithm verification
   try {
     const decoded = jwt.verify(token, JWT_SECRET, { algorithms: ['HS256'] });
+    const decodedRole = String(decoded?.role || '').toUpperCase();
+    // Instant revocation check for suspended or deleted secretary accounts
+    if (decodedRole === 'SECRETAIRE' || decodedRole === 'SECRETARY') {
+      const liveSec = db.findOne('users', u => u.uuid === decoded.uuid || u.id === decoded.uuid);
+      if (!liveSec || String(liveSec.accountStatus || liveSec.account_status || 'ACTIVE').toUpperCase() === 'SUSPENDED') {
+        return res.status(403).json({
+          success: false,
+          error: 'ACCOUNT_SUSPENDED',
+          message: 'Votre compte secrétariat a été suspendu ou désactivé par le médecin.'
+        });
+      }
+      decoded.secretaryPermissions = liveSec.secretaryPermissions || liveSec.secretary_permissions || null;
+      decoded.doctorId = liveSec.doctorId || liveSec.doctor_id || decoded.doctorId || null;
+    }
     req.user = decoded;
     req.token = token;
     next();

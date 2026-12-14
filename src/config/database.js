@@ -162,6 +162,8 @@ class Database {
           avatar: u.avatar || null,
           passwordHash: u.password_hash,
           doctorId: u.doctor_id,
+          accountStatus: u.account_status || 'ACTIVE',
+          secretaryPermissions: parseJsonSafe(u.secretary_permissions, null),
           createdAt: toIso(u.created_at)
         }));
       }
@@ -481,15 +483,17 @@ class Database {
       if (collection === 'users') {
         if (action === 'insert' || action === 'update') {
           await mysqlDb.query(
-            `INSERT INTO users (uuid, email, password_hash, name, role, doctor_id, phone, avatar, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            `INSERT INTO users (uuid, email, password_hash, name, role, doctor_id, phone, avatar, secretary_permissions, account_status, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON DUPLICATE KEY UPDATE
                password_hash = VALUES(password_hash),
                name = VALUES(name),
                role = VALUES(role),
                doctor_id = VALUES(doctor_id),
                phone = VALUES(phone),
-               avatar = VALUES(avatar);`,
+               avatar = VALUES(avatar),
+               secretary_permissions = VALUES(secretary_permissions),
+               account_status = VALUES(account_status);`,
             [
               item.uuid,
               item.email,
@@ -499,6 +503,8 @@ class Database {
               item.doctorId || item.doctor_id || null,
               item.phone || null,
               item.avatar || null,
+              item.secretaryPermissions ? JSON.stringify(item.secretaryPermissions) : (item.secretary_permissions || null),
+              item.accountStatus || item.account_status || 'ACTIVE',
               toMySqlDate(item.createdAt) || new Date()
             ]
           );

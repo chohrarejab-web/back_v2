@@ -73,6 +73,7 @@ const adminRoutes = require('./src/routes/admin.routes');
 const aiRoutes = require('./src/routes/ai.routes');
 const communicationsRoutes = require('./src/routes/communications.routes');
 const paymentsRoutes = require('./src/routes/payments.routes');
+const secretaryRoutes = require('./src/routes/secretary.routes');
 const { router: notificationsRoutes } = require('./src/routes/notifications.routes');
 const { adminCampaignsRouter, publicCampaignsRouter, startCampaignWorker } = require('./src/routes/campaigns.routes');
 
@@ -320,6 +321,7 @@ app.use('/api/ai', expensiveApiLimiter, aiRoutes);
 app.use('/api/notifications', notificationsRoutes);
 app.use('/api/communications', expensiveApiLimiter, communicationsRoutes);
 app.use('/api/payments', paymentsRoutes);
+app.use('/api/secretary', secretaryRoutes);
 
 // Secure File Uploads & Serving (auto-converts raster images to AVIF)
 app.post('/api/uploads', expensiveApiLimiter, verifyToken, async (req, res) => {
