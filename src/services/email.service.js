@@ -333,6 +333,20 @@ class EmailService {
 
     if (transport.provider === 'RESEND_API') {
       try {
+        const formattedTags = Array.isArray(tags) && tags.length > 0
+          ? tags
+              .map((t, idx) => {
+                if (t && typeof t === 'object' && t.name && t.value) return t;
+                if (typeof t === 'string' && t.trim()) {
+                  return {
+                    name: `tag_${idx + 1}`,
+                    value: t.trim().replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64)
+                  };
+                }
+                return null;
+              })
+              .filter(Boolean)
+          : [];
         const res = await fetch('https://api.resend.com/emails', {
           method: 'POST',
           headers: {
@@ -344,7 +358,7 @@ class EmailService {
             to: [to],
             subject: subject,
             html: html,
-            ...(Array.isArray(tags) && tags.length > 0 ? { tags } : {})
+            ...(formattedTags.length > 0 ? { tags: formattedTags } : {})
           })
         });
         const json = await res.json();

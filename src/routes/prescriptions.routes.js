@@ -309,6 +309,8 @@ router.post(
 
       // 3. Send Email if requested (deliveryChannel === 'email') and an email address is provided
       let emailSent = false;
+      let emailError = null;
+      let emailProvider = null;
       if (deliveryChannel === 'email' && cleanEmail) {
         try {
           const safeDoc = EmailService.escapeHtml(doctorName);
@@ -332,16 +334,21 @@ router.post(
                 <p style="font-size: 12px; color: #64748b;">Code de vérification pharmacie : <strong>${EmailService.escapeHtml(finalId)}</strong><br/>Lien direct : ${safeUrl}</p>
               </div>
             </div>`;
-          await EmailService.deliverEmail({
+          const delivery = await EmailService.deliverEmail({
             to: cleanEmail,
             subject: `Votre Ordonnance Électronique — ${doctorName}`,
             html,
             text: waText,
-            tags: ['prescription', 'patient-delivery']
+            tags: [{ name: 'category', value: 'prescription' }]
           });
-          emailSent = true;
+          emailSent = Boolean(delivery?.delivered);
+          emailProvider = delivery?.provider || null;
+          if (!emailSent) {
+            emailError = delivery?.error || delivery?.note || 'Échec de livraison email.';
+          }
         } catch (emailErr) {
           console.warn('[Prescriptions] Email send note:', emailErr.message);
+          emailError = emailErr.message;
         }
       }
 
@@ -350,6 +357,8 @@ router.post(
         accountFound: Boolean(matchedAccount),
         notifiedAccount,
         emailSent,
+        emailError,
+        emailProvider,
         matchedPatient: matchedAccount
           ? { uuid: matchedAccount.uuid || matchedAccount.id, name: matchedAccount.name, email: matchedAccount.email, phone: matchedAccount.phone }
           : null,
