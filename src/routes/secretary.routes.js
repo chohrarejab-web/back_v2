@@ -188,11 +188,30 @@ router.patch(
 
       db.update('users', (u) => u.uuid === existing.uuid, updates);
       const updated = db.findOne('users', (u) => u.uuid === existing.uuid);
+      const safeUpdated = toSafeSecretary(updated);
+
+      // Push real-time permission/status update to the secretary's live session (no page refresh needed)
+      const io = req.app.get('io');
+      if (io && safeUpdated) {
+        const payload = {
+          doctorId: safeUpdated.doctorId || doctorId,
+          secretaryUuid: safeUpdated.uuid,
+          secretaryEmail: safeUpdated.email,
+          name: safeUpdated.name,
+          accountStatus: safeUpdated.accountStatus,
+          permissions: safeUpdated.permissions,
+          updatedAt: new Date().toISOString()
+        };
+        if (payload.doctorId) {
+          io.to(`doctor:${payload.doctorId}`).emit('secretary:updated', payload);
+        }
+        io.emit('secretary:updated', payload);
+      }
 
       res.json({
         success: true,
         message: 'Compte secrétariat mis à jour avec succès.',
-        data: toSafeSecretary(updated)
+        data: safeUpdated
       });
     } catch (err) {
       res.status(500).json({ success: false, message: 'Erreur mise à jour secrétaire: ' + err.message });
@@ -222,6 +241,23 @@ router.delete(
       }
 
       db.remove('users', (u) => u.uuid === existing.uuid);
+
+      // Immediately revoke the secretary's active browser session if logged in
+      const io = req.app.get('io');
+      if (io) {
+        const targetDoctorId = existing.doctorId || existing.doctor_id || doctorId;
+        const payload = {
+          doctorId: targetDoctorId,
+          secretaryUuid: existing.uuid,
+          secretaryEmail: existing.email,
+          deletedAt: new Date().toISOString()
+        };
+        if (targetDoctorId) {
+          io.to(`doctor:${targetDoctorId}`).emit('secretary:deleted', payload);
+        }
+        io.emit('secretary:deleted', payload);
+      }
+
       res.json({
         success: true,
         message: `Compte secrétariat de ${existing.name} supprimé définitivement.`
