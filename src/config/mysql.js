@@ -179,6 +179,34 @@ async function initSchema() {
         console.log(`✅ [MySQL] Added column ${mig.table}.${mig.column}`);
       }
     }
+
+    // Ensure checkout_handoffs table exists for real-time Doctor -> Secretary billing handoff
+    await conn.query(`
+      CREATE TABLE IF NOT EXISTS checkout_handoffs (
+        id VARCHAR(80) PRIMARY KEY,
+        doctor_id VARCHAR(80) NOT NULL,
+        appointment_id VARCHAR(120) NULL,
+        patient_name VARCHAR(200) NOT NULL,
+        patient_phone VARCHAR(60) NULL,
+        acte VARCHAR(255) NULL,
+        base_fee DECIMAL(10,2) NOT NULL DEFAULT 0,
+        extra_acts TEXT NULL,
+        total DECIMAL(10,2) NOT NULL DEFAULT 0,
+        cnam TINYINT(1) NOT NULL DEFAULT 0,
+        part_cnam DECIMAL(10,2) NOT NULL DEFAULT 0,
+        part_patient DECIMAL(10,2) NOT NULL DEFAULT 0,
+        is_free_control TINYINT(1) NOT NULL DEFAULT 0,
+        note_for_secretary TEXT NULL,
+        status VARCHAR(20) NOT NULL DEFAULT 'PENDING',
+        payment_mode VARCHAR(50) NULL,
+        created_by VARCHAR(150) NULL,
+        collected_by VARCHAR(150) NULL,
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        collected_at DATETIME NULL,
+        INDEX idx_checkout_doctor_status (doctor_id, status),
+        INDEX idx_checkout_created (created_at)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+    `);
   } finally {
     await conn.end();
   }

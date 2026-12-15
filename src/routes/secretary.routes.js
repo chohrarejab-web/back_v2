@@ -1,9 +1,45 @@
 const express = require('express');
 const bcrypt = require('bcryptjs');
 const db = require('../config/database');
+const mysqlDb = require('../config/mysql');
 const { verifyToken, requireRole } = require('../middleware/auth');
 
 const router = express.Router();
+
+// In-memory fallback store if MySQL is temporarily unavailable
+const memoryCheckouts = [];
+
+function normalizeCheckoutRow(r) {
+  if (!r) return null;
+  let extraActs = [];
+  try {
+    extraActs = Array.isArray(r.extra_acts)
+      ? r.extra_acts
+      : (typeof r.extra_acts === 'string' && r.extra_acts ? JSON.parse(r.extra_acts) : (Array.isArray(r.extraActs) ? r.extraActs : []));
+  } catch { extraActs = []; }
+  return {
+    id: r.id,
+    doctorId: r.doctor_id || r.doctorId,
+    appointmentId: r.appointment_id || r.appointmentId || null,
+    patientName: r.patient_name || r.patientName || 'Patient',
+    patientPhone: r.patient_phone || r.patientPhone || '',
+    acte: r.acte || 'Consultation',
+    baseFee: Number(r.base_fee ?? r.baseFee ?? 0),
+    extraActs,
+    total: Number(r.total ?? 0),
+    cnam: Boolean(r.cnam),
+    partCnam: Number(r.part_cnam ?? r.partCnam ?? 0),
+    partPatient: Number(r.part_patient ?? r.partPatient ?? r.total ?? 0),
+    isFreeControl: Boolean(r.is_free_control ?? r.isFreeControl),
+    noteForSecretary: r.note_for_secretary ?? r.noteForSecretary ?? '',
+    status: String(r.status || 'PENDING').toUpperCase(),
+    paymentMode: r.payment_mode || r.paymentMode || null,
+    createdBy: r.created_by || r.createdBy || '',
+    collectedBy: r.collected_by || r.collectedBy || null,
+    createdAt: r.created_at || r.createdAt || new Date().toISOString(),
+    collectedAt: r.collected_at || r.collectedAt || null
+  };
+}
 
 const DEFAULT_SECRETARY_PERMISSIONS = {
   agenda: true,
@@ -46,6 +82,246 @@ function toSafeSecretary(u) {
     createdAt: u.createdAt || u.created_at || null
   };
 }
+
+// ═══════════════════════════════════════════════════════════════════════════
+// DOCTOR -> SECRETARY LIVE CHECKOUT HANDOFF ("À Encaisser")
+// ═══════════════════════════════════════════════════════════════════════════
+
+// GET /api/secretary/checkouts - List pending (or all recent) checkouts for this cabinet
+router.get(
+  '/checkouts',
+  verifyToken,
+  requireRole('DOCTOR', 'PRATICIEN', 'SECRETAIRE', 'SECRETARY', 'ADMIN', 'SUPER_ADMIN'),
+  async (req, res) => {
+    try {
+      const doctorId = resolveDoctorScope(req);
+      if (!doctorId) {
+        return res.status(400).json({ success: false, message: 'Identifiant cabinet introuvable.' });
+      }
+      const statusFilter = String(req.query?.status || 'PENDING').toUpperCase();
+
+      if (mysqlDb.isMysqlConnected()) {
+        const sql = statusFilter === 'ALL'
+          ? 'SELECT * FROM checkout_handoffs WHERE doctor_id = ? ORDER BY created_at DESC LIMIT 50'
+          : 'SELECT * FROM checkout_handoffs WHERE doctor_id = ? AND status = ? ORDER BY created_at DESC LIMIT 50';
+        const params = statusFilter === 'ALL' ? [String(doctorId)] : [String(doctorId), statusFilter];
+        const result = await mysqlDb.query(sql, params);
+        const rows = (result.rows || []).map(normalizeCheckoutRow);
+        return res.json({ success: true, count: rows.length, data: rows });
+      }
+
+      const rows = memoryCheckouts
+        .filter((c) => String(c.doctorId) === String(doctorId) && (statusFilter === 'ALL' || c.status === statusFilter))
+        .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+      return res.json({ success: true, count: rows.length, data: rows });
+    } catch (err) {
+      res.status(500).json({ success: false, message: 'Erreur chargement encaissements: ' + err.message });
+    }
+  }
+);
+
+// POST /api/secretary/checkouts - Doctor sends a patient's fee & admin note to the secretary's desk
+router.post(
+  '/checkouts',
+  verifyToken,
+  requireRole('DOCTOR', 'PRATICIEN', 'ADMIN', 'SUPER_ADMIN'),
+  async (req, res) => {
+    try {
+      const doctorId = resolveDoctorScope(req);
+      if (!doctorId) {
+        return res.status(400).json({ success: false, message: 'Identifiant médecin introuvable.' });
+      }
+      const b = req.body || {};
+      const patientName = String(b.patientName || b.patient || '').trim() || 'Patient';
+      const total = Math.max(0, Number(b.total ?? b.baseFee ?? 0) || 0);
+      const baseFee = Math.max(0, Number(b.baseFee ?? total) || 0);
+      const cnam = Boolean(b.cnam) && total > 0;
+      const partCnam = cnam ? Math.min(total, Math.max(0, Number(b.partCnam ?? 0) || 0)) : 0;
+      const partPatient = Math.max(0, Number(b.partPatient ?? (total - partCnam)) || 0);
+      const extraActs = Array.isArray(b.extraActs) ? b.extraActs : [];
+      const item = {
+        id: `chk-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+        doctorId: String(doctorId),
+        appointmentId: b.appointmentId ? String(b.appointmentId) : null,
+        patientName,
+        patientPhone: String(b.patientPhone || b.telephone || '').trim(),
+        acte: String(b.acte || 'Consultation').trim(),
+        baseFee,
+        extraActs,
+        total,
+        cnam,
+        partCnam,
+        partPatient,
+        isFreeControl: Boolean(b.isFreeControl),
+        noteForSecretary: String(b.noteForSecretary || b.notes || '').trim(),
+        status: 'PENDING',
+        paymentMode: null,
+        createdBy: String(b.createdBy || req.user?.name || 'Médecin').trim(),
+        collectedBy: null,
+        createdAt: new Date().toISOString(),
+        collectedAt: null
+      };
+
+      if (mysqlDb.isMysqlConnected()) {
+        await mysqlDb.query(
+          `INSERT INTO checkout_handoffs
+            (id, doctor_id, appointment_id, patient_name, patient_phone, acte, base_fee, extra_acts, total, cnam, part_cnam, part_patient, is_free_control, note_for_secretary, status, created_by, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?)`,
+          [
+            item.id,
+            item.doctorId,
+            item.appointmentId,
+            item.patientName,
+            item.patientPhone,
+            item.acte,
+            item.baseFee,
+            JSON.stringify(item.extraActs),
+            item.total,
+            item.cnam ? 1 : 0,
+            item.partCnam,
+            item.partPatient,
+            item.isFreeControl ? 1 : 0,
+            item.noteForSecretary,
+            item.createdBy,
+            mysqlDb.toMySqlDate(item.createdAt)
+          ]
+        );
+      } else {
+        memoryCheckouts.unshift(item);
+      }
+
+      const io = req.app.get('io');
+      if (io) {
+        io.to(`doctor:${item.doctorId}`).emit('checkout:created', item);
+        io.emit('checkout:created', item);
+      }
+
+      res.status(201).json({
+        success: true,
+        message: `Montant (${item.total} TND) envoyé au secrétariat pour ${item.patientName}.`,
+        data: item
+      });
+    } catch (err) {
+      res.status(500).json({ success: false, message: 'Erreur envoi au secrétariat: ' + err.message });
+    }
+  }
+);
+
+// PATCH /api/secretary/checkouts/:id/collect - Secretary collects payment & logs it as PAID
+router.patch(
+  '/checkouts/:id/collect',
+  verifyToken,
+  requireRole('DOCTOR', 'PRATICIEN', 'SECRETAIRE', 'SECRETARY', 'ADMIN', 'SUPER_ADMIN'),
+  async (req, res) => {
+    try {
+      const doctorId = resolveDoctorScope(req);
+      const id = req.params.id;
+      const paymentMode = String(req.body?.paymentMode || req.body?.mode || 'Espèces').trim();
+      const collectedBy = String(req.user?.name || 'Secrétariat').trim();
+      const collectedAt = new Date().toISOString();
+
+      let item = null;
+      if (mysqlDb.isMysqlConnected()) {
+        const found = await mysqlDb.query('SELECT * FROM checkout_handoffs WHERE id = ? LIMIT 1', [id]);
+        if (!found.rows || found.rows.length === 0) {
+          return res.status(404).json({ success: false, message: 'Demande d\'encaissement introuvable.' });
+        }
+        item = normalizeCheckoutRow(found.rows[0]);
+        const role = String(req.user?.role || '').toUpperCase();
+        const isAdmin = role === 'ADMIN' || role === 'SUPER_ADMIN';
+        if (!isAdmin && String(item.doctorId) !== String(doctorId)) {
+          return res.status(403).json({ success: false, message: 'Accès refusé à cet encaissement.' });
+        }
+        await mysqlDb.query(
+          `UPDATE checkout_handoffs SET status = 'PAID', payment_mode = ?, collected_by = ?, collected_at = ? WHERE id = ?`,
+          [paymentMode, collectedBy, mysqlDb.toMySqlDate(collectedAt), id]
+        );
+        item.status = 'PAID';
+        item.paymentMode = paymentMode;
+        item.collectedBy = collectedBy;
+        item.collectedAt = collectedAt;
+      } else {
+        const idx = memoryCheckouts.findIndex((c) => c.id === id);
+        if (idx === -1) {
+          return res.status(404).json({ success: false, message: 'Demande d\'encaissement introuvable.' });
+        }
+        item = memoryCheckouts[idx];
+        item.status = 'PAID';
+        item.paymentMode = paymentMode;
+        item.collectedBy = collectedBy;
+        item.collectedAt = collectedAt;
+      }
+
+      // Also mark the linked appointment as PAID if it exists in DB
+      if (item.appointmentId) {
+        try {
+          const isUnpaid = paymentMode === 'Impayé';
+          db.update('appointments', (a) => String(a.id) === String(item.appointmentId), {
+            paid: !isUnpaid,
+            paymentStatus: isUnpaid ? 'UNPAID' : 'PAID',
+            mode: paymentMode,
+            statut: isUnpaid ? 'Terminée (Impayé)' : 'Terminée & Réglée',
+            collectedBy,
+            collectedAt
+          });
+        } catch {}
+      }
+
+      const io = req.app.get('io');
+      if (io) {
+        io.to(`doctor:${item.doctorId}`).emit('checkout:paid', item);
+        io.emit('checkout:paid', item);
+      }
+
+      res.json({
+        success: true,
+        message: `Encaissement confirmé (${item.partPatient} TND • ${paymentMode}).`,
+        data: item
+      });
+    } catch (err) {
+      res.status(500).json({ success: false, message: 'Erreur encaissement: ' + err.message });
+    }
+  }
+);
+
+// DELETE /api/secretary/checkouts/:id - Dismiss / cancel a pending checkout handoff
+router.delete(
+  '/checkouts/:id',
+  verifyToken,
+  requireRole('DOCTOR', 'PRATICIEN', 'SECRETAIRE', 'SECRETARY', 'ADMIN', 'SUPER_ADMIN'),
+  async (req, res) => {
+    try {
+      const doctorId = resolveDoctorScope(req);
+      const id = req.params.id;
+      let targetDocId = doctorId;
+
+      if (mysqlDb.isMysqlConnected()) {
+        const found = await mysqlDb.query('SELECT doctor_id FROM checkout_handoffs WHERE id = ? LIMIT 1', [id]);
+        if (found.rows && found.rows.length > 0) {
+          targetDocId = found.rows[0].doctor_id;
+          await mysqlDb.query('DELETE FROM checkout_handoffs WHERE id = ?', [id]);
+        }
+      } else {
+        const idx = memoryCheckouts.findIndex((c) => c.id === id);
+        if (idx >= 0) {
+          targetDocId = memoryCheckouts[idx].doctorId;
+          memoryCheckouts.splice(idx, 1);
+        }
+      }
+
+      const io = req.app.get('io');
+      if (io) {
+        const payload = { id, doctorId: targetDocId };
+        if (targetDocId) io.to(`doctor:${targetDocId}`).emit('checkout:cancelled', payload);
+        io.emit('checkout:cancelled', payload);
+      }
+
+      res.json({ success: true, message: 'Demande d\'encaissement retirée.' });
+    } catch (err) {
+      res.status(500).json({ success: false, message: err.message });
+    }
+  }
+);
 
 // GET /api/secretary - List secretaries belonging strictly to the authenticated doctor's cabinet
 router.get(
