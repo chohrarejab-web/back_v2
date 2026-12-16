@@ -133,8 +133,16 @@ router.post(
       }
       const b = req.body || {};
       const patientName = String(b.patientName || b.patient || '').trim() || 'Patient';
-      const total = Math.max(0, Number(b.total ?? b.baseFee ?? 0) || 0);
-      const baseFee = Math.max(0, Number(b.baseFee ?? total) || 0);
+      const rawTotal = Number(b.total ?? b.baseFee ?? 0);
+      const rawBaseFee = Number(b.baseFee ?? rawTotal);
+      if (!Number.isFinite(rawTotal) || rawTotal < 0 || rawTotal > 100000 || !Number.isFinite(rawBaseFee) || rawBaseFee < 0 || rawBaseFee > 100000) {
+        return res.status(400).json({
+          success: false,
+          message: 'Montant invalide : le montant maximum autorisé est de 100 000 TND.'
+        });
+      }
+      const total = Math.round(rawTotal * 100) / 100;
+      const baseFee = Math.round(rawBaseFee * 100) / 100;
       const cnam = Boolean(b.cnam) && total > 0;
       const partCnam = cnam ? Math.min(total, Math.max(0, Number(b.partCnam ?? 0) || 0)) : 0;
       // En Tunisie, le patient règle 100% du total au cabinet puis se fait rembourser par la CNAM
