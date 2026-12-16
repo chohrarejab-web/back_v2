@@ -221,6 +221,37 @@ router.patch(
       const collectedBy = String(req.user?.name || 'Secrétariat').trim();
       const collectedAt = new Date().toISOString();
 
+      // Optional nursing/desk acts added by the secretary (e.g. Pansement / Fasma, Injection / Seringue)
+      // Anti-fraud: doctor's baseFee & doctor's extraActs are NEVER reduced or modified — only appended.
+      const rawSecActs = Array.isArray(req.body?.secretaryActs) ? req.body.secretaryActs : [];
+      const cleanSecActs = rawSecActs
+        .map((a) => ({
+          label: String(a?.label || '').trim(),
+          price: Math.max(0, Number(a?.price) || 0),
+          addedBySecretary: true
+        }))
+        .filter((a) => a.label.length > 0);
+      const secActsSum = cleanSecActs.reduce((sum, a) => sum + a.price, 0);
+
+      const applySecretaryAdditions = (target) => {
+        const existingActs = Array.isArray(target.extraActs) ? target.extraActs : [];
+        const mergedActs = cleanSecActs.length > 0 ? [...existingActs, ...cleanSecActs] : existingActs;
+        const baseTotal = Number(target.total || 0);
+        const finalTotal = Math.round((baseTotal + secActsSum) * 100) / 100;
+        const secLabels = cleanSecActs.map((a) => a.label);
+        const finalActe = secLabels.length > 0
+          ? `${target.acte || 'Consultation'} + ${secLabels.join(' + ')}`
+          : (target.acte || 'Consultation');
+        target.extraActs = mergedActs;
+        target.acte = finalActe;
+        target.total = finalTotal;
+        target.partPatient = finalTotal;
+        target.status = 'PAID';
+        target.paymentMode = paymentMode;
+        target.collectedBy = collectedBy;
+        target.collectedAt = collectedAt;
+      };
+
       let item = null;
       if (mysqlDb.isMysqlConnected()) {
         const found = await mysqlDb.query('SELECT * FROM checkout_handoffs WHERE id = ? LIMIT 1', [id]);
@@ -233,27 +264,33 @@ router.patch(
         if (!isAdmin && String(item.doctorId) !== String(doctorId)) {
           return res.status(403).json({ success: false, message: 'Accès refusé à cet encaissement.' });
         }
+        applySecretaryAdditions(item);
         await mysqlDb.query(
-          `UPDATE checkout_handoffs SET status = 'PAID', payment_mode = ?, collected_by = ?, collected_at = ? WHERE id = ?`,
-          [paymentMode, collectedBy, mysqlDb.toMySqlDate(collectedAt), id]
+          `UPDATE checkout_handoffs
+             SET status = 'PAID', payment_mode = ?, collected_by = ?, collected_at = ?,
+                 acte = ?, extra_acts = ?, total = ?, part_patient = ?
+           WHERE id = ?`,
+          [
+            paymentMode,
+            collectedBy,
+            mysqlDb.toMySqlDate(collectedAt),
+            item.acte,
+            JSON.stringify(item.extraActs),
+            item.total,
+            item.partPatient,
+            id
+          ]
         );
-        item.status = 'PAID';
-        item.paymentMode = paymentMode;
-        item.collectedBy = collectedBy;
-        item.collectedAt = collectedAt;
       } else {
         const idx = memoryCheckouts.findIndex((c) => c.id === id);
         if (idx === -1) {
           return res.status(404).json({ success: false, message: 'Demande d\'encaissement introuvable.' });
         }
         item = memoryCheckouts[idx];
-        item.status = 'PAID';
-        item.paymentMode = paymentMode;
-        item.collectedBy = collectedBy;
-        item.collectedAt = collectedAt;
+        applySecretaryAdditions(item);
       }
 
-      // Also mark the linked appointment as PAID if it exists in DB
+      // Also mark the linked appointment as PAID (and sync updated total/acte if secretary added nursing acts)
       if (item.appointmentId) {
         try {
           const isUnpaid = paymentMode === 'Impayé';
@@ -261,6 +298,11 @@ router.patch(
             paid: !isUnpaid,
             paymentStatus: isUnpaid ? 'UNPAID' : 'PAID',
             mode: paymentMode,
+            acte: item.acte,
+            extraActs: item.extraActs,
+            total: item.total,
+            partPatient: item.total,
+            fee: `${item.total} TND`,
             statut: isUnpaid ? 'Terminée (Impayé)' : 'Terminée & Réglée',
             collectedBy,
             collectedAt
