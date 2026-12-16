@@ -137,7 +137,8 @@ router.post(
       const baseFee = Math.max(0, Number(b.baseFee ?? total) || 0);
       const cnam = Boolean(b.cnam) && total > 0;
       const partCnam = cnam ? Math.min(total, Math.max(0, Number(b.partCnam ?? 0) || 0)) : 0;
-      const partPatient = Math.max(0, Number(b.partPatient ?? (total - partCnam)) || 0);
+      // En Tunisie, le patient règle 100% du total au cabinet puis se fait rembourser par la CNAM
+      const partPatient = total;
       const extraActs = Array.isArray(b.extraActs) ? b.extraActs : [];
       const item = {
         id: `chk-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
@@ -275,7 +276,7 @@ router.patch(
 
       res.json({
         success: true,
-        message: `Encaissement confirmé (${item.partPatient} TND • ${paymentMode}).`,
+        message: `Encaissement confirmé (${item.total} TND • ${paymentMode}).`,
         data: item
       });
     } catch (err) {
