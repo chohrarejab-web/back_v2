@@ -20,11 +20,16 @@
     "express": "^4.22.2",
     "firebase-admin": "^14.5.1",
     "jsonwebtoken": "^9.0.3",
-    "mysql2": "^3.26.1",
-    "nodemailer": "^10.0.12",
+    "mysql2": "^3.27.0",
+    "nodemailer": "^10.6.7",
     "pg": "^8.23.0",
     "sharp": "^0.35.6",
     "socket.io": "^4.8.3",
     "uuid": "^14.0.2"
+  },
+  "overrides": {
+    "ws": ">=8.23.3",
+    "websocket-driver": ">=0.8.3",
+    "@fastify/busboy": ">=3.2.7"
   }
 }
