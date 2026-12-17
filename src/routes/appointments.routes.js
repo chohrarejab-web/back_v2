@@ -84,7 +84,10 @@ function normalizeAppointmentDate(dateInput, createdAt = null) {
       const numMatch = str.match(/(\d{1,2})/);
       if (numMatch) {
         const dayNum = parseInt(numMatch[1], 10);
-        const d = new Date(today.getFullYear(), mIdx, dayNum, 12, 0, 0);
+        let d = new Date(today.getFullYear(), mIdx, dayNum, 12, 0, 0);
+        if (today.getTime() - d.getTime() > 180 * 86400000) {
+          d = new Date(today.getFullYear() + 1, mIdx, dayNum, 12, 0, 0);
+        }
         return getLocalIsoDate(d);
       }
     }
@@ -112,7 +115,10 @@ function normalizeAppointmentDate(dateInput, createdAt = null) {
     const dayNum = parseInt(numMatch[1], 10);
     for (const [key, mIdx] of Object.entries(latinMonths)) {
       if (lower.includes(key)) {
-        const d = new Date(today.getFullYear(), mIdx, dayNum, 12, 0, 0);
+        let d = new Date(today.getFullYear(), mIdx, dayNum, 12, 0, 0);
+        if (today.getTime() - d.getTime() > 180 * 86400000) {
+          d = new Date(today.getFullYear() + 1, mIdx, dayNum, 12, 0, 0);
+        }
         return getLocalIsoDate(d);
       }
     }
@@ -208,13 +214,19 @@ function calculateAvailableSlots(schedule, appointmentsForDay = [], dateInput = 
     };
   }
 
-  const slotDuration = parseInt(schedule?.slotDuration || 20, 10);
+  const slotDuration = parseInt(schedule?.slotDuration || 30, 10);
   const slots = [];
+  const seenSlots = new Set();
 
   function parseMinutes(tStr) {
-    if (!tStr) return null;
-    const parts = tStr.replace('h', ':').split(':');
-    return parseInt(parts[0], 10) * 60 + parseInt(parts[1] || '0', 10);
+    if (!tStr || typeof tStr !== 'string') return null;
+    const trimmed = tStr.trim();
+    if (!trimmed || trimmed === '--' || /sans|ferm[eé]/i.test(trimmed)) return null;
+    const parts = trimmed.replace('h', ':').split(':');
+    const h = parseInt(parts[0], 10);
+    const m = parseInt(parts[1] || '0', 10);
+    if (!Number.isFinite(h) || !Number.isFinite(m)) return null;
+    return h * 60 + m;
   }
 
   function formatTime(mins) {
@@ -223,24 +235,32 @@ function calculateAvailableSlots(schedule, appointmentsForDay = [], dateInput = 
     return `${h}:${m}`;
   }
 
-  const matinStart = parseMinutes(dayConfig.matinStart || '08:30');
-  const matinEnd = parseMinutes(dayConfig.matinEnd || '13:00');
-  const pauseStart = parseMinutes(dayConfig.pauseStart);
-  const pauseEnd = parseMinutes(dayConfig.pauseEnd);
-  const apremStart = parseMinutes(dayConfig.apremStart || '14:00');
-  const apremEnd = parseMinutes(dayConfig.apremEnd || '18:30');
+  const hasExplicitMatin = dayConfig.matinStart !== undefined || dayConfig.matinEnd !== undefined;
+  const hasExplicitAprem = dayConfig.apremStart !== undefined || dayConfig.apremEnd !== undefined;
+  const matinStart = hasExplicitMatin ? parseMinutes(dayConfig.matinStart) : parseMinutes('08:30');
+  const matinEnd = hasExplicitMatin ? parseMinutes(dayConfig.matinEnd) : parseMinutes('13:00');
+  const apremStart = hasExplicitAprem ? parseMinutes(dayConfig.apremStart) : parseMinutes('14:00');
+  const apremEnd = hasExplicitAprem ? parseMinutes(dayConfig.apremEnd) : parseMinutes('18:30');
 
   // Morning slots
-  if (matinStart !== null && matinEnd !== null) {
-    for (let t = matinStart; t + slotDuration <= matinEnd; t += slotDuration) {
-      slots.push(formatTime(t));
+  if (matinStart !== null && matinEnd !== null && matinEnd > matinStart) {
+    for (let t = matinStart; t < matinEnd; t += slotDuration) {
+      const f = formatTime(t);
+      if (!seenSlots.has(f)) {
+        seenSlots.add(f);
+        slots.push(f);
+      }
     }
   }
 
   // Afternoon slots
-  if (apremStart !== null && apremEnd !== null) {
-    for (let t = apremStart; t + slotDuration <= apremEnd; t += slotDuration) {
-      slots.push(formatTime(t));
+  if (apremStart !== null && apremEnd !== null && apremEnd > apremStart) {
+    for (let t = apremStart; t < apremEnd; t += slotDuration) {
+      const f = formatTime(t);
+      if (!seenSlots.has(f)) {
+        seenSlots.add(f);
+        slots.push(f);
+      }
     }
   }
 
@@ -283,6 +303,7 @@ function calculateAvailableSlots(schedule, appointmentsForDay = [], dateInput = 
     isOpen: true,
     onLeave: false,
     slots: freeSlots,
+    availableSlots: freeSlots,
     allSlots: slots,
     bookedSlots: Array.from(bookedSet),
     blockedSlots: Array.from(blockedSet)
@@ -976,7 +997,7 @@ router.get('/available-slots-batch/:doctorId', (req, res) => {
       .split(',')
       .map(d => d.trim())
       .filter(Boolean)
-      .slice(0, 14);
+      .slice(0, 35);
 
     if (rawDates.length === 0) {
       rawDates.push(normalizeAppointmentDate(new Date()));
