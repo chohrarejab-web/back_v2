@@ -104,24 +104,29 @@ router.get('/', optionalToken, (req, res) => {
   });
   const doctorDelays = db.get('doctorDelays') || {};
   let delayMinutes = 0;
+  let delayReason = '';
   let delayUpdatedAt = new Date().toISOString();
 
   if (doctorId) {
     if (doctorDelays[doctorId] && typeof doctorDelays[doctorId].minutes === 'number') {
       delayMinutes = doctorDelays[doctorId].minutes;
+      delayReason = doctorDelays[doctorId].reason || '';
       delayUpdatedAt = doctorDelays[doctorId].updatedAt || delayUpdatedAt;
     } else {
       const doc = db.findOne('doctors', d => d.id === doctorId || d.uuid === doctorId);
       if (doc && typeof doc.delayMinutes === 'number') {
         delayMinutes = doc.delayMinutes;
+        delayReason = doc.delayReason || '';
         delayUpdatedAt = doc.delayUpdatedAt || delayUpdatedAt;
       } else {
         // Strict isolation: if this doctor has not explicitly set a delay, default to 0 (à l'heure)
         delayMinutes = 0;
+        delayReason = '';
       }
     }
   } else {
     delayMinutes = doctorDelays['doc-1']?.minutes ?? db.get('delayMinutes') ?? 0;
+    delayReason = doctorDelays['doc-1']?.reason ?? db.get('delayReason') ?? '';
     delayUpdatedAt = doctorDelays['doc-1']?.updatedAt ?? db.get('delayUpdatedAt') ?? delayUpdatedAt;
   }
 
@@ -142,6 +147,7 @@ router.get('/', optionalToken, (req, res) => {
     success: true,
     doctorId: doctorId || 'doc-1',
     delayMinutes,
+    delayReason,
     delayUpdatedAt,
     count: waitingTodayQueue.length,
     waitingCount: waitingTodayQueue.length,
@@ -152,9 +158,13 @@ router.get('/', optionalToken, (req, res) => {
 });
 
 // POST /api/queue/delay - Doctor or Secretary signals a delay (Staff only)
-router.post('/delay', verifyToken, requireRole('DOCTOR', 'PRATICIEN', 'SECRETAIRE', 'SECRETARY', 'ADMIN', 'SUPER_ADMIN'), validateBody({ minutes: { type: 'number', min: 0, max: 300 } }), (req, res) => {
+// minutes: 0 = on time, -1 = unspecified delay (no precise time), 1..1440 = exact minutes
+router.post('/delay', verifyToken, requireRole('DOCTOR', 'PRATICIEN', 'SECRETAIRE', 'SECRETARY', 'ADMIN', 'SUPER_ADMIN'), validateBody({ minutes: { type: 'number', min: -1, max: 1440 } }), (req, res) => {
   const minutes = (req.body.minutes !== undefined) ? req.body.minutes : ((req.body.delayMinutes !== undefined) ? req.body.delayMinutes : 0);
-  const val = parseInt(minutes, 10) || 0;
+  const parsed = parseInt(minutes, 10);
+  const val = Number.isNaN(parsed) ? 0 : Math.max(-1, Math.min(1440, parsed));
+  const cleanReason = val === 0 ? '' : String(req.body.reason || '').trim().slice(0, 120);
+  const silent = Boolean(req.body.silent);
   const callerRole = (req.user?.role || '').toUpperCase();
   const isAdmin = callerRole === 'ADMIN' || callerRole === 'SUPER_ADMIN';
   if (!isAdmin && req.body.doctorId && req.user?.doctorId && String(req.body.doctorId) !== String(req.user.doctorId)) {
@@ -163,14 +173,28 @@ router.post('/delay', verifyToken, requireRole('DOCTOR', 'PRATICIEN', 'SECRETAIR
   const doctorId = isAdmin ? (req.body.doctorId || 'doc-1') : (req.user?.doctorId || req.body.doctorId || 'doc-1');
   const nowIso = new Date().toISOString();
 
+  const formatDelayFr = (m) => {
+    if (m === -1) return 'durée indéterminée';
+    if (m >= 60) {
+      const h = Math.floor(m / 60);
+      const rem = m % 60;
+      return rem > 0 ? `+${h}h ${String(rem).padStart(2, '0')}` : `+${h}h`;
+    }
+    return `+${m} min`;
+  };
+  const isDelayed = val === -1 || val > 0;
+  const formattedDelay = formatDelayFr(val);
+  const reasonSuffix = cleanReason ? ` (${cleanReason})` : '';
+
   if (!db.data.doctorDelays) db.data.doctorDelays = {};
-  db.data.doctorDelays[doctorId] = { minutes: val, updatedAt: nowIso };
+  db.data.doctorDelays[doctorId] = { minutes: val, reason: cleanReason, updatedAt: nowIso };
 
   // Sync to doctor object in database
   const doc = db.findOne('doctors', d => d.id === doctorId || d.uuid === doctorId);
   let docDisplayName = 'Le cabinet médical';
   if (doc) {
     doc.delayMinutes = val;
+    doc.delayReason = cleanReason;
     doc.delayUpdatedAt = nowIso;
     if (doc.name) {
       docDisplayName = doc.name.startsWith('Dr') ? doc.name : `Dr. ${doc.name}`;
@@ -180,6 +204,7 @@ router.post('/delay', verifyToken, requireRole('DOCTOR', 'PRATICIEN', 'SECRETAIR
   // Only sync platform-level delay if this is the primary doctor (doc-1)
   if (doctorId === 'doc-1') {
     db.data.delayMinutes = val;
+    db.data.delayReason = cleanReason;
     db.data.delayUpdatedAt = nowIso;
   }
 
@@ -191,6 +216,8 @@ router.post('/delay', verifyToken, requireRole('DOCTOR', 'PRATICIEN', 'SECRETAIR
       doctorId, 
       delayMinutes: val, 
       minutes: val, 
+      delayReason: cleanReason,
+      reason: cleanReason,
       updatedAt: nowIso,
       doctorName: docDisplayName
     };
@@ -201,40 +228,51 @@ router.post('/delay', verifyToken, requireRole('DOCTOR', 'PRATICIEN', 'SECRETAIR
 
     // Broadcast with doctorId attached so subscribers can filter per doctor
     io.emit('queue:delay', payload);
-    io.emit('queue:update', { doctorId, delayMinutes: val, minutes: val, updatedAt: nowIso });
-    io.emit('queue:updated', { doctorId, delayMinutes: val, minutes: val, updatedAt: nowIso });
+    io.emit('queue:update', { doctorId, delayMinutes: val, minutes: val, delayReason: cleanReason, updatedAt: nowIso });
+    io.emit('queue:updated', { doctorId, delayMinutes: val, minutes: val, delayReason: cleanReason, updatedAt: nowIso });
   }
 
-  broadcastNotification(io, {
-    space: 'patient',
-    doctorId,
-    doctorName: docDisplayName,
-    icon: val > 0 ? '⏱️' : '🟢',
-    title: val > 0 ? `Avis de Retard - ${docDisplayName}` : `${docDisplayName} à l'heure`,
-    message: val > 0 
-      ? `${docDisplayName} a signalé un retard temporaire estimé à +${val} min.` 
-      : `${docDisplayName} fonctionne à l'heure exacte. Aucun retard.`,
-    category: 'queue',
-    actionUrl: '/patient/dashboard'
-  });
+  if (!silent) {
+    broadcastNotification(io, {
+      space: 'patient',
+      doctorId,
+      doctorName: docDisplayName,
+      icon: isDelayed ? '⏱️' : '🟢',
+      title: isDelayed ? `Avis de Retard - ${docDisplayName}` : `${docDisplayName} à l'heure`,
+      message: val === -1
+        ? `${docDisplayName} accuse actuellement un retard (durée non précisée)${reasonSuffix}. Vous serez informé dès que possible.`
+        : val > 0 
+          ? `${docDisplayName} a signalé un retard temporaire estimé à ${formattedDelay}${reasonSuffix}.` 
+          : `${docDisplayName} fonctionne à l'heure exacte. Aucun retard.`,
+      category: 'queue',
+      actionUrl: '/patient/dashboard'
+    });
+  }
 
   broadcastNotification(io, {
     space: 'secretary',
     doctorId,
     doctorName: docDisplayName,
-    icon: val > 0 ? '⏱️' : '🟢',
-    title: val > 0 ? `Retard Praticien Signalé (${docDisplayName})` : `${docDisplayName} à l'heure`,
-    message: val > 0 
-      ? `${docDisplayName} a accusé un retard de +${val} min sur son planning de consultations.` 
-      : `${docDisplayName} est à l'heure exacte.`,
+    icon: isDelayed ? '⏱️' : '🟢',
+    title: isDelayed ? `Retard Praticien Signalé (${docDisplayName})` : `${docDisplayName} à l'heure`,
+    message: val === -1
+      ? `${docDisplayName} signale un retard de durée indéterminée${reasonSuffix}.`
+      : val > 0 
+        ? `${docDisplayName} a accusé un retard de ${formattedDelay}${reasonSuffix} sur son planning de consultations.` 
+        : `${docDisplayName} est à l'heure exacte.`,
     category: 'queue'
   });
 
   res.json({
     success: true,
     doctorId,
-    message: val > 0 ? `Retard de +${val} min enregistré pour ${docDisplayName}.` : `Cabinet de ${docDisplayName} recalibré à l'heure exacte.`,
+    message: val === -1
+      ? `Retard sans heure précise enregistré pour ${docDisplayName}${reasonSuffix}.`
+      : val > 0
+        ? `Retard de ${formattedDelay} enregistré pour ${docDisplayName}${reasonSuffix}.`
+        : `Cabinet de ${docDisplayName} recalibré à l'heure exacte.`,
     delayMinutes: val,
+    delayReason: cleanReason,
     delayUpdatedAt: nowIso
   });
 });

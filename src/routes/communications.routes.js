@@ -402,7 +402,7 @@ router.post('/reply', (req, res) => {
 // POST /api/communications/broadcast-delay - Send real-time WhatsApp & SMS delay alerts to all waiting patients
 router.post('/broadcast-delay', (req, res) => {
   try {
-    const { doctorId = 'doc-1', doctorName = 'Dr. Selim Ben Ali', minutes = 15, channel = 'all' } = req.body;
+    const { doctorId = 'doc-1', doctorName = 'Dr. Selim Ben Ali', minutes = 15, reason = '', channel = 'all' } = req.body;
     const queue = (db.get('queue') || []).filter(item => (!doctorId || item.doctorId === doctorId) && item.stage !== 'TERMINE');
 
     if (!queue.length) {
@@ -413,6 +413,23 @@ router.post('/broadcast-delay', (req, res) => {
       });
     }
 
+    const cleanReason = String(reason || '').trim().slice(0, 120);
+    const reasonClause = cleanReason ? ` (${cleanReason})` : '';
+    const isUnspecified = Number(minutes) === -1;
+    const formatDelayFr = (m) => {
+      if (Number(m) >= 60) {
+        const h = Math.floor(Number(m) / 60);
+        const rem = Number(m) % 60;
+        return rem > 0 ? `${h}h ${String(rem).padStart(2, '0')}` : `${h}h`;
+      }
+      return `${m} minutes`;
+    };
+    const delayLabelShort = isUnspecified
+      ? 'durée indéterminée'
+      : Number(minutes) >= 60
+        ? `+${formatDelayFr(minutes)}`
+        : `+${minutes} min`;
+
     ensureInitialCommunications(doctorId);
     const sentList = [];
     const io = req.app.get('io');
@@ -421,7 +438,9 @@ router.post('/broadcast-delay', (req, res) => {
     queue.forEach((patient, idx) => {
       const pName = patient.patient || patient.patientName || `Patient #${idx + 1}`;
       const pPhone = patient.phone || '+216 98 123 456';
-      const msgText = `Information Cabinet : Bonjour ${pName}, le ${doctorName} a un décalage imprévu d'environ ${minutes} minutes suite à une urgence. Vous pouvez vous présenter en conséquence sans attente prolongée.`;
+      const msgText = isUnspecified
+        ? `Information Cabinet : Bonjour ${pName}, le ${doctorName} accuse actuellement un retard imprévu${reasonClause}. Nous vous tiendrons informé dès que possible. Merci de votre compréhension.`
+        : `Information Cabinet : Bonjour ${pName}, le ${doctorName} a un décalage imprévu d'environ ${formatDelayFr(minutes)}${reasonClause}. Vous pouvez vous présenter en conséquence sans attente prolongée.`;
 
       const commRecord = {
         id: `comm-delay-${Date.now()}-${idx}`,
@@ -460,7 +479,7 @@ router.post('/broadcast-delay', (req, res) => {
         doctorName,
         icon: '⏱️',
         title: 'Alertes Retard Diffusées en Temps Réel',
-        message: `${sentList.length} notification(s) WhatsApp & SMS transmises aux patients en attente (+${minutes} min).`,
+        message: `${sentList.length} notification(s) WhatsApp & SMS transmises aux patients en attente (${delayLabelShort}${reasonClause}).`,
         category: 'cabinet'
       });
 
@@ -470,7 +489,9 @@ router.post('/broadcast-delay', (req, res) => {
         doctorName,
         icon: '⏱️',
         title: `Message Cabinet · ${doctorName}`,
-        message: `Le ${doctorName} signale un décalage d'environ +${minutes} min. Merci de votre compréhension.`,
+        message: isUnspecified
+          ? `Le ${doctorName} signale un retard en cours (durée non précisée)${reasonClause}. Merci de votre compréhension.`
+          : `Le ${doctorName} signale un décalage d'environ ${delayLabelShort}${reasonClause}. Merci de votre compréhension.`,
         category: 'queue',
         actionUrl: '/patient/dashboard'
       });
