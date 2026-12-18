@@ -1780,6 +1780,197 @@ router.put('/:id', verifyToken, requireRole('DOCTOR', 'PRATICIEN', 'SECRETAIRE',
   }
 });
 
+// ============================================================================
+// MÉDECIN REMPLAÇANT (Doctor Replacement Periods)
+// ============================================================================
+function normalizeAppointmentIsoDate(raw) {
+  if (!raw) return '';
+  const s = String(raw).trim();
+  if (/^\d{4}-\d{2}-\d{2}/.test(s)) return s.slice(0, 10);
+  const dmy = s.match(/^(\d{2})\/(\d{2})\/(\d{4})/);
+  if (dmy) return `${dmy[3]}-${dmy[2]}-${dmy[1]}`;
+  return '';
+}
+
+function getTodayIsoLocal() {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+function findAffectedAppointmentsForRange(doctorId, startDate, endDate) {
+  const allApts = db.get('appointments') || [];
+  return allApts.filter((a) => {
+    if (!a || String(a.doctorId) !== String(doctorId)) return false;
+    const status = String(a.status || '').toUpperCase();
+    if (['CANCELLED', 'ANNULE', 'ANNULÉ', 'COMPLETED', 'TERMINE', 'TERMINÉ'].includes(status)) return false;
+    const iso = normalizeAppointmentIsoDate(a.date || a.appointmentDate);
+    if (!iso) return false;
+    return iso >= startDate && iso <= endDate;
+  });
+}
+
+// GET /api/doctors/:id/replacements - Publicly readable so patients & booking flow can see active/upcoming replacements
+router.get('/:id/replacements', (req, res) => {
+  try {
+    const doctorId = req.params.id;
+    const store = db.get('doctorReplacements') || {};
+    const doc = db.findOne('doctors', d => String(d.id) === String(doctorId) || String(d.uuid) === String(doctorId));
+    const list = Array.isArray(store[doctorId])
+      ? store[doctorId]
+      : (Array.isArray(doc?.replacements) ? doc.replacements : []);
+
+    const sorted = [...list].sort((a, b) => String(a.startDate || '').localeCompare(String(b.startDate || '')));
+    const today = getTodayIsoLocal();
+    const activeReplacement = sorted.find(r => r.startDate <= today && r.endDate >= today) || null;
+    const upcomingReplacements = sorted.filter(r => r.endDate >= today);
+
+    return res.json({
+      success: true,
+      doctorId,
+      activeReplacement,
+      upcomingReplacements,
+      replacements: sorted
+    });
+  } catch (err) {
+    console.error('[Doctor] GET replacements error:', err);
+    return res.status(500).json({ success: false, message: 'Erreur lors du chargement des remplacements.' });
+  }
+});
+
+// POST /api/doctors/:id/replacements - Create a replacement period (Doctor/Secretary/Admin)
+router.post('/:id/replacements', verifyToken, requireRole('DOCTOR', 'PRATICIEN', 'SECRETAIRE', 'SECRETARY', 'ADMIN', 'SUPER_ADMIN'), (req, res) => {
+  try {
+    const doctorId = req.params.id;
+    const callerRole = (req.user?.role || '').toUpperCase();
+    const isAdmin = callerRole === 'ADMIN' || callerRole === 'SUPER_ADMIN';
+    if (!isAdmin && req.user?.doctorId && String(req.user.doctorId) !== String(doctorId)) {
+      return res.status(403).json({ success: false, message: 'Accès interdit : vous ne pouvez gérer que votre propre cabinet.' });
+    }
+
+    const {
+      replacementName = '',
+      specialty = '',
+      phone = '',
+      cnom = '',
+      startDate = '',
+      endDate = '',
+      reason = '',
+      note = ''
+    } = req.body || {};
+
+    const cleanName = String(replacementName).trim().slice(0, 120);
+    const cleanStart = normalizeAppointmentIsoDate(startDate);
+    const cleanEnd = normalizeAppointmentIsoDate(endDate || startDate);
+
+    if (!cleanName) {
+      return res.status(400).json({ success: false, message: 'Le nom du médecin remplaçant est requis.' });
+    }
+    if (!cleanStart || !cleanEnd || cleanEnd < cleanStart) {
+      return res.status(400).json({ success: false, message: 'Veuillez sélectionner une période valide (date de début et date de fin).' });
+    }
+
+    const formattedName = /^dr\.?\s/i.test(cleanName) ? cleanName : `Dr. ${cleanName}`;
+    const entry = {
+      id: `rep-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      doctorId,
+      replacementName: formattedName,
+      specialty: String(specialty || '').trim().slice(0, 120),
+      phone: String(phone || '').trim().slice(0, 40),
+      cnom: String(cnom || '').trim().slice(0, 60),
+      startDate: cleanStart,
+      endDate: cleanEnd,
+      reason: String(reason || '').trim().slice(0, 140),
+      note: String(note || '').trim().slice(0, 240),
+      createdAt: new Date().toISOString()
+    };
+
+    if (!db.data.doctorReplacements) db.data.doctorReplacements = {};
+    const existing = Array.isArray(db.data.doctorReplacements[doctorId]) ? db.data.doctorReplacements[doctorId] : [];
+    const updatedList = [...existing, entry].sort((a, b) => String(a.startDate).localeCompare(String(b.startDate)));
+    db.data.doctorReplacements[doctorId] = updatedList;
+
+    const doc = db.findOne('doctors', d => String(d.id) === String(doctorId) || String(d.uuid) === String(doctorId));
+    if (doc) {
+      doc.replacements = updatedList;
+    }
+
+    db.save();
+    invalidateDoctorsCache();
+
+    const today = getTodayIsoLocal();
+    const activeReplacement = updatedList.find(r => r.startDate <= today && r.endDate >= today) || null;
+    const affected = findAffectedAppointmentsForRange(doctorId, cleanStart, cleanEnd);
+
+    const io = req.app.get('io');
+    if (io) {
+      io.emit('doctor:replacement-updated', {
+        doctorId,
+        replacements: updatedList,
+        activeReplacement
+      });
+    }
+
+    return res.json({
+      success: true,
+      replacement: entry,
+      replacements: updatedList,
+      activeReplacement,
+      affectedAppointmentsCount: affected.length,
+      message: `Remplacement par ${formattedName} enregistré (${cleanStart} → ${cleanEnd}).`
+    });
+  } catch (err) {
+    console.error('[Doctor] POST replacement error:', err);
+    return res.status(500).json({ success: false, message: 'Erreur lors de la création du remplacement.' });
+  }
+});
+
+// DELETE /api/doctors/:id/replacements/:replacementId - Cancel/end a replacement period
+router.delete('/:id/replacements/:replacementId', verifyToken, requireRole('DOCTOR', 'PRATICIEN', 'SECRETAIRE', 'SECRETARY', 'ADMIN', 'SUPER_ADMIN'), (req, res) => {
+  try {
+    const { id: doctorId, replacementId } = req.params;
+    const callerRole = (req.user?.role || '').toUpperCase();
+    const isAdmin = callerRole === 'ADMIN' || callerRole === 'SUPER_ADMIN';
+    if (!isAdmin && req.user?.doctorId && String(req.user.doctorId) !== String(doctorId)) {
+      return res.status(403).json({ success: false, message: 'Accès interdit : vous ne pouvez gérer que votre propre cabinet.' });
+    }
+
+    if (!db.data.doctorReplacements) db.data.doctorReplacements = {};
+    const existing = Array.isArray(db.data.doctorReplacements[doctorId]) ? db.data.doctorReplacements[doctorId] : [];
+    const updatedList = existing.filter(r => String(r.id) !== String(replacementId));
+    db.data.doctorReplacements[doctorId] = updatedList;
+
+    const doc = db.findOne('doctors', d => String(d.id) === String(doctorId) || String(d.uuid) === String(doctorId));
+    if (doc) {
+      doc.replacements = updatedList;
+    }
+
+    db.save();
+    invalidateDoctorsCache();
+
+    const today = getTodayIsoLocal();
+    const activeReplacement = updatedList.find(r => r.startDate <= today && r.endDate >= today) || null;
+
+    const io = req.app.get('io');
+    if (io) {
+      io.emit('doctor:replacement-updated', {
+        doctorId,
+        replacements: updatedList,
+        activeReplacement
+      });
+    }
+
+    return res.json({
+      success: true,
+      replacements: updatedList,
+      activeReplacement,
+      message: 'Période de remplacement supprimée.'
+    });
+  } catch (err) {
+    console.error('[Doctor] DELETE replacement error:', err);
+    return res.status(500).json({ success: false, message: 'Erreur lors de la suppression du remplacement.' });
+  }
+});
+
 module.exports = router;
 
 
