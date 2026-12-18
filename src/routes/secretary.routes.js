@@ -256,7 +256,8 @@ router.patch(
       const doctorId = resolveDoctorScope(req);
       const id = req.params.id;
       const paymentMode = String(req.body?.paymentMode || req.body?.mode || 'Espèces').trim();
-      const collectedBy = String(req.user?.name || 'Secrétariat').trim();
+      const dbUser = req.user?.uuid ? db.findOne('users', (u) => u.uuid === req.user.uuid) : null;
+      const collectedBy = String(dbUser?.name || req.user?.name || req.body?.collectedBy || 'Secrétariat').trim();
       const collectedAt = new Date().toISOString();
 
       // Optional nursing/desk acts added by the secretary (e.g. Pansement / Fasma, Injection / Seringue)
@@ -343,6 +344,7 @@ router.patch(
             fee: `${item.total} TND`,
             statut: isUnpaid ? 'Terminée (Impayé)' : 'Terminée & Réglée',
             collectedBy,
+            validatedBy: collectedBy,
             collectedAt
           });
         } catch {}
