@@ -8,6 +8,36 @@ const router = express.Router();
 
 // In-memory fallback store if MySQL is temporarily unavailable
 const memoryCheckouts = [];
+const memoryIntercom = [];
+
+function normalizeIntercomRow(r) {
+  if (!r) return null;
+  let presets = [];
+  try {
+    presets = Array.isArray(r.presets)
+      ? r.presets
+      : (typeof r.presets === 'string' && r.presets ? JSON.parse(r.presets) : []);
+  } catch { presets = []; }
+  return {
+    id: r.id,
+    doctorId: String(r.doctor_id || r.doctorId || ''),
+    kind: String(r.kind || 'TASK').toUpperCase() === 'CHAT' ? 'CHAT' : 'TASK',
+    senderRole: String(r.sender_role || r.senderRole || 'DOCTOR').toUpperCase(),
+    senderName: r.sender_name || r.senderName || '',
+    patientName: r.patient_name || r.patientName || '',
+    patientPhone: r.patient_phone || r.patientPhone || '',
+    appointmentId: r.appointment_id || r.appointmentId || null,
+    presets,
+    message: r.message || '',
+    timing: String(r.timing || 'AFTER').toUpperCase(),
+    priority: String(r.priority || 'NORMAL').toUpperCase() === 'URGENT' ? 'URGENT' : 'NORMAL',
+    status: String(r.status || 'PENDING').toUpperCase(),
+    secretaryNote: r.secretary_note ?? r.secretaryNote ?? '',
+    completedBy: r.completed_by || r.completedBy || null,
+    createdAt: r.created_at || r.createdAt || new Date().toISOString(),
+    completedAt: r.completed_at || r.completedAt || null
+  };
+}
 
 function normalizeCheckoutRow(r) {
   if (!r) return null;
@@ -368,6 +398,254 @@ router.delete(
       }
 
       res.json({ success: true, message: 'Demande d\'encaissement retirée.' });
+    } catch (err) {
+      res.status(500).json({ success: false, message: err.message });
+    }
+  }
+);
+
+// ═══════════════════════════════════════════════════════════════════════════
+// CABINET INTERCOM & NURSING TASKS (Doctor <-> Secretary / Nurse real-time)
+// ═══════════════════════════════════════════════════════════════════════════
+
+// GET /api/secretary/intercom - List nursing tasks & intercom chat scoped strictly to doctorId
+router.get(
+  '/intercom',
+  verifyToken,
+  requireRole('DOCTOR', 'PRATICIEN', 'SECRETAIRE', 'SECRETARY', 'ADMIN', 'SUPER_ADMIN'),
+  async (req, res) => {
+    try {
+      const doctorId = resolveDoctorScope(req);
+      if (!doctorId) {
+        return res.status(400).json({ success: false, message: 'Identifiant cabinet introuvable.' });
+      }
+
+      if (mysqlDb.isMysqlConnected()) {
+        const result = await mysqlDb.query(
+          'SELECT * FROM cabinet_intercom WHERE doctor_id = ? ORDER BY created_at DESC LIMIT 80',
+          [String(doctorId)]
+        );
+        const rows = (result.rows || []).map(normalizeIntercomRow);
+        return res.json({ success: true, count: rows.length, data: rows });
+      }
+
+      const rows = memoryIntercom
+        .filter((x) => String(x.doctorId) === String(doctorId))
+        .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt))
+        .slice(0, 80);
+      return res.json({ success: true, count: rows.length, data: rows });
+    } catch (err) {
+      res.status(500).json({ success: false, message: 'Erreur chargement intercom cabinet: ' + err.message });
+    }
+  }
+);
+
+// POST /api/secretary/intercom - Send a nursing task (TASK) or intercom message (CHAT)
+router.post(
+  '/intercom',
+  verifyToken,
+  requireRole('DOCTOR', 'PRATICIEN', 'SECRETAIRE', 'SECRETARY', 'ADMIN', 'SUPER_ADMIN'),
+  async (req, res) => {
+    try {
+      const doctorId = resolveDoctorScope(req);
+      if (!doctorId) {
+        return res.status(400).json({ success: false, message: 'Identifiant cabinet introuvable.' });
+      }
+      const b = req.body || {};
+      const userRole = String(req.user?.role || '').toUpperCase();
+      const senderRole = (userRole === 'SECRETAIRE' || userRole === 'SECRETARY') ? 'SECRETAIRE' : 'DOCTOR';
+      const kind = String(b.kind || 'TASK').toUpperCase() === 'CHAT' ? 'CHAT' : 'TASK';
+      const presets = Array.isArray(b.presets)
+        ? b.presets.map((p) => String(p || '').trim()).filter(Boolean).slice(0, 12)
+        : [];
+      const message = String(b.message || '').trim().slice(0, 1500);
+
+      if (kind === 'TASK' && presets.length === 0 && !message) {
+        return res.status(400).json({ success: false, message: 'Sélectionnez au moins un soin ou saisissez une consigne.' });
+      }
+      if (kind === 'CHAT' && !message) {
+        return res.status(400).json({ success: false, message: 'Le message ne peut pas être vide.' });
+      }
+
+      const item = {
+        id: `ic-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+        doctorId: String(doctorId),
+        kind,
+        senderRole,
+        senderName: String(req.user?.name || (senderRole === 'SECRETAIRE' ? 'Secrétariat' : 'Médecin')).trim(),
+        patientName: String(b.patientName || '').trim().slice(0, 180),
+        patientPhone: String(b.patientPhone || '').trim().slice(0, 60),
+        appointmentId: b.appointmentId ? String(b.appointmentId).slice(0, 120) : null,
+        presets,
+        message,
+        timing: ['BEFORE', 'DURING', 'AFTER'].includes(String(b.timing || '').toUpperCase())
+          ? String(b.timing).toUpperCase()
+          : 'AFTER',
+        priority: String(b.priority || '').toUpperCase() === 'URGENT' ? 'URGENT' : 'NORMAL',
+        status: kind === 'CHAT' ? 'SENT' : 'PENDING',
+        secretaryNote: '',
+        completedBy: null,
+        createdAt: new Date().toISOString(),
+        completedAt: null
+      };
+
+      if (mysqlDb.isMysqlConnected()) {
+        await mysqlDb.query(
+          `INSERT INTO cabinet_intercom
+            (id, doctor_id, kind, sender_role, sender_name, patient_name, patient_phone, appointment_id, presets, message, timing, priority, status, secretary_note, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?)`,
+          [
+            item.id,
+            item.doctorId,
+            item.kind,
+            item.senderRole,
+            item.senderName,
+            item.patientName || null,
+            item.patientPhone || null,
+            item.appointmentId,
+            JSON.stringify(item.presets),
+            item.message,
+            item.timing,
+            item.priority,
+            item.status,
+            mysqlDb.toMySqlDate(item.createdAt)
+          ]
+        );
+      } else {
+        memoryIntercom.unshift(item);
+        if (memoryIntercom.length > 200) memoryIntercom.length = 200;
+      }
+
+      const io = req.app.get('io');
+      if (io) {
+        io.to(`doctor:${item.doctorId}`).emit('intercom:created', item);
+      }
+
+      res.status(201).json({ success: true, data: item });
+    } catch (err) {
+      res.status(500).json({ success: false, message: 'Erreur envoi intercom: ' + err.message });
+    }
+  }
+);
+
+// PATCH /api/secretary/intercom/:id/status - Mark task IN_PROGRESS / DONE with optional vitals/reply note
+router.patch(
+  '/intercom/:id/status',
+  verifyToken,
+  requireRole('DOCTOR', 'PRATICIEN', 'SECRETAIRE', 'SECRETARY', 'ADMIN', 'SUPER_ADMIN'),
+  async (req, res) => {
+    try {
+      const doctorId = resolveDoctorScope(req);
+      const id = req.params.id;
+      const nextStatus = ['PENDING', 'IN_PROGRESS', 'DONE', 'READ'].includes(String(req.body?.status || '').toUpperCase())
+        ? String(req.body.status).toUpperCase()
+        : 'DONE';
+      const secretaryNote = req.body?.secretaryNote !== undefined
+        ? String(req.body.secretaryNote || '').trim().slice(0, 800)
+        : undefined;
+      const completedBy = String(req.user?.name || 'Secrétariat').trim();
+      const completedAt = nextStatus === 'DONE' ? new Date().toISOString() : null;
+
+      let item = null;
+      if (mysqlDb.isMysqlConnected()) {
+        const found = await mysqlDb.query('SELECT * FROM cabinet_intercom WHERE id = ? LIMIT 1', [id]);
+        if (!found.rows || found.rows.length === 0) {
+          return res.status(404).json({ success: false, message: 'Élément introuvable.' });
+        }
+        item = normalizeIntercomRow(found.rows[0]);
+        const role = String(req.user?.role || '').toUpperCase();
+        const isAdmin = role === 'ADMIN' || role === 'SUPER_ADMIN';
+        if (!isAdmin && String(item.doctorId) !== String(doctorId)) {
+          return res.status(403).json({ success: false, message: 'Accès refusé à ce cabinet.' });
+        }
+        item.status = nextStatus;
+        if (secretaryNote !== undefined) item.secretaryNote = secretaryNote;
+        item.completedBy = nextStatus === 'DONE' ? completedBy : null;
+        item.completedAt = completedAt;
+
+        await mysqlDb.query(
+          `UPDATE cabinet_intercom
+             SET status = ?, secretary_note = ?, completed_by = ?, completed_at = ?
+           WHERE id = ?`,
+          [
+            item.status,
+            item.secretaryNote || '',
+            item.completedBy,
+            completedAt ? mysqlDb.toMySqlDate(completedAt) : null,
+            id
+          ]
+        );
+      } else {
+        item = memoryIntercom.find((x) => x.id === id) || null;
+        if (!item) {
+          return res.status(404).json({ success: false, message: 'Élément introuvable.' });
+        }
+        const role = String(req.user?.role || '').toUpperCase();
+        const isAdmin = role === 'ADMIN' || role === 'SUPER_ADMIN';
+        if (!isAdmin && String(item.doctorId) !== String(doctorId)) {
+          return res.status(403).json({ success: false, message: 'Accès refusé à ce cabinet.' });
+        }
+        item.status = nextStatus;
+        if (secretaryNote !== undefined) item.secretaryNote = secretaryNote;
+        item.completedBy = nextStatus === 'DONE' ? completedBy : null;
+        item.completedAt = completedAt;
+      }
+
+      const io = req.app.get('io');
+      if (io) {
+        io.to(`doctor:${item.doctorId}`).emit('intercom:updated', item);
+      }
+
+      res.json({ success: true, data: item });
+    } catch (err) {
+      res.status(500).json({ success: false, message: 'Erreur mise à jour tâche: ' + err.message });
+    }
+  }
+);
+
+// DELETE /api/secretary/intercom/:id - Delete a task or chat item
+router.delete(
+  '/intercom/:id',
+  verifyToken,
+  requireRole('DOCTOR', 'PRATICIEN', 'SECRETAIRE', 'SECRETARY', 'ADMIN', 'SUPER_ADMIN'),
+  async (req, res) => {
+    try {
+      const doctorId = resolveDoctorScope(req);
+      const id = req.params.id;
+      let targetDocId = doctorId;
+
+      if (mysqlDb.isMysqlConnected()) {
+        const found = await mysqlDb.query('SELECT doctor_id FROM cabinet_intercom WHERE id = ? LIMIT 1', [id]);
+        if (!found.rows || found.rows.length === 0) {
+          return res.status(404).json({ success: false, message: 'Élément introuvable.' });
+        }
+        targetDocId = String(found.rows[0].doctor_id);
+        const role = String(req.user?.role || '').toUpperCase();
+        const isAdmin = role === 'ADMIN' || role === 'SUPER_ADMIN';
+        if (!isAdmin && targetDocId !== String(doctorId)) {
+          return res.status(403).json({ success: false, message: 'Accès refusé à ce cabinet.' });
+        }
+        await mysqlDb.query('DELETE FROM cabinet_intercom WHERE id = ?', [id]);
+      } else {
+        const idx = memoryIntercom.findIndex((x) => x.id === id);
+        if (idx < 0) {
+          return res.status(404).json({ success: false, message: 'Élément introuvable.' });
+        }
+        targetDocId = String(memoryIntercom[idx].doctorId);
+        const role = String(req.user?.role || '').toUpperCase();
+        const isAdmin = role === 'ADMIN' || role === 'SUPER_ADMIN';
+        if (!isAdmin && targetDocId !== String(doctorId)) {
+          return res.status(403).json({ success: false, message: 'Accès refusé à ce cabinet.' });
+        }
+        memoryIntercom.splice(idx, 1);
+      }
+
+      const io = req.app.get('io');
+      if (io && targetDocId) {
+        io.to(`doctor:${targetDocId}`).emit('intercom:deleted', { id, doctorId: targetDocId });
+      }
+
+      res.json({ success: true, message: 'Élément supprimé.' });
     } catch (err) {
       res.status(500).json({ success: false, message: err.message });
     }

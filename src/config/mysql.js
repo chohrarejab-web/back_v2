@@ -207,6 +207,31 @@ async function initSchema() {
         INDEX idx_checkout_created (created_at)
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
     `);
+
+    // Ensure cabinet_intercom table exists for Doctor <-> Secretary/Nurse tasks & intercom chat
+    await conn.query(`
+      CREATE TABLE IF NOT EXISTS cabinet_intercom (
+        id VARCHAR(80) PRIMARY KEY,
+        doctor_id VARCHAR(80) NOT NULL,
+        kind VARCHAR(20) NOT NULL DEFAULT 'TASK',
+        sender_role VARCHAR(30) NOT NULL DEFAULT 'DOCTOR',
+        sender_name VARCHAR(150) NULL,
+        patient_name VARCHAR(200) NULL,
+        patient_phone VARCHAR(60) NULL,
+        appointment_id VARCHAR(120) NULL,
+        presets TEXT NULL,
+        message TEXT NULL,
+        timing VARCHAR(30) NULL DEFAULT 'AFTER',
+        priority VARCHAR(20) NOT NULL DEFAULT 'NORMAL',
+        status VARCHAR(20) NOT NULL DEFAULT 'PENDING',
+        secretary_note TEXT NULL,
+        completed_by VARCHAR(150) NULL,
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        completed_at DATETIME NULL,
+        INDEX idx_intercom_doctor_created (doctor_id, created_at),
+        INDEX idx_intercom_doctor_status (doctor_id, kind, status)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+    `);
   } finally {
     await conn.end();
   }
