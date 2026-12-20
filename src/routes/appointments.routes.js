@@ -13,6 +13,12 @@ const {
   setIdempotentResponse,
   allocateDailyTicket
 } = require('../utils/concurrency');
+const {
+  APPOINTMENT_STATUS,
+  normalizeAppointmentStatus,
+  statusToLegacyStage,
+  toQueueProjection
+} = require('../utils/appointmentStatus');
 
 const router = express.Router();
 
@@ -551,8 +557,12 @@ router.post('/', optionalToken, async (req, res) => {
       const feeDigits = parseInt(String(feeDoctor?.fee ?? '70').replace(/\D/g, ''), 10);
       const authoritativeFee = `${(feeDigits >= 0 && feeDigits <= 1000) ? feeDigits : 70} TND`;
 
-      const CLIENT_ALLOWED_STATUS = ['CONFIRMED', 'EN_ATTENTE'];
-      const safeStatus = CLIENT_ALLOWED_STATUS.includes(req.body.status) ? req.body.status : null;
+      const CLIENT_ALLOWED_STATUS = ['NOT_ON_CABINET', 'EN_ATTENTE', 'CONFIRMED'];
+      const safeStatus = CLIENT_ALLOWED_STATUS.includes(req.body.status)
+        ? normalizeAppointmentStatus(req.body.status)
+        : null;
+      const initialStatus = safeStatus || (isPointage ? APPOINTMENT_STATUS.EN_ATTENTE : APPOINTMENT_STATUS.NOT_ON_CABINET);
+      const nowIso = new Date().toISOString();
 
       const newAppointment = {
         id: req.body.id || `apt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -575,8 +585,13 @@ router.post('/', optionalToken, async (req, res) => {
         motif,
         source: req.body.source || (isPointage ? 'POINTAGE_COMPTOIR' : 'ONLINE'),
         ticketNumber: req.body.ticketNumber || ticketStr,
-        status: safeStatus || (isPointage ? 'EN_ATTENTE' : 'CONFIRMED'),
-        createdAt: new Date().toISOString()
+        queuePosition: nextRank,
+        checkedInAt: initialStatus === APPOINTMENT_STATUS.EN_ATTENTE ? nowIso : null,
+        calledAt: null,
+        completedAt: null,
+        status: initialStatus,
+        stage: statusToLegacyStage(initialStatus),
+        createdAt: nowIso
       };
 
       try {
@@ -598,22 +613,7 @@ router.post('/', optionalToken, async (req, res) => {
         throw insertErr;
       }
 
-      const queueEntry = {
-        uuid: `q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        appointmentId: newAppointment.id,
-        patient: patientName,
-        doctor: newAppointment.doctorName,
-        doctorId: newAppointment.doctorId,
-        rank: nextRank,
-        stage: 'SALLE_D_ATTENTE',
-        ticket: ticketStr,
-        time,
-        dateIso: targetDateIso,
-        createdAt: new Date().toISOString(),
-        bookedFor: newAppointment.bookedFor,
-        relation: newAppointment.relation
-      };
-      db.insert('queue', queueEntry);
+      const queueEntry = toQueueProjection(newAppointment);
 
       const responseBody = {
         success: true,
@@ -630,7 +630,7 @@ router.post('/', optionalToken, async (req, res) => {
       return res.status(lockResult.earlyResponse.status).json(lockResult.earlyResponse.body);
     }
 
-    const { newAppointment, queueEntry } = lockResult;
+    const { newAppointment } = lockResult;
 
     // Broadcast WebSocket event if io is attached (including PII-free live slot update)
     const io = req.app.get('io');
@@ -641,7 +641,7 @@ router.post('/', optionalToken, async (req, res) => {
         time: newAppointment.time,
         status: 'BOOKED'
       });
-      io.emit('queue:updated', { queue: db.get('queue'), delayMinutes: db.get('delayMinutes') });
+      io.emit('queue:updated', { doctorId: newAppointment.doctorId, delayMinutes: db.get('delayMinutes') });
       io.emit('appointment:new', newAppointment);
       if (newAppointment.doctorId) {
         io.to(`doctor:${newAppointment.doctorId}`).to(`cabinet:${newAppointment.doctorId}`).to('admin').emit('appointment:new', newAppointment);
@@ -1154,12 +1154,75 @@ router.post('/block', verifyToken, requireRole('DOCTOR', 'PRATICIEN', 'SECRETAIR
   }
 });
 
+// PATCH /api/appointments/:id/status - Clean 4-state cabinet transition (+ ANNULE)
+router.patch('/:id/status', verifyToken, (req, res) => {
+  try {
+    const callerIsStaff = isStaffCaller(req);
+    const requestedStatus = normalizeAppointmentStatus(req.body?.status || req.body?.stage);
+    if (!callerIsStaff && requestedStatus !== APPOINTMENT_STATUS.ANNULE) {
+      return res.status(403).json({ success: false, message: "Accès réservé au praticien ou au secrétariat." });
+    }
+    const apt = db.findOne('appointments', (a) => a.id === req.params.id);
+    if (!apt) {
+      return res.status(404).json({ success: false, message: 'Rendez-vous introuvable.' });
+    }
+    const callerRole = (req.user?.role || '').toUpperCase();
+    const callerUid = req.user?.uuid;
+    if (!callerIsStaff && apt.patientId !== callerUid && apt.bookerId !== callerUid) {
+      return res.status(403).json({ success: false, error: 'IDOR_ACCESS_DENIED', message: 'Vous ne pouvez modifier que vos propres rendez-vous.' });
+    }
+    if (callerIsStaff && ['DOCTOR', 'PRATICIEN', 'SECRETARY', 'SECRETAIRE'].includes(callerRole) && req.user?.doctorId && apt.doctorId && String(apt.doctorId) !== String(req.user.doctorId)) {
+      return res.status(403).json({ success: false, error: 'TENANT_ACCESS_DENIED', message: 'Ce rendez-vous appartient à un autre cabinet.' });
+    }
+
+    const nowIso = new Date().toISOString();
+    const updates = {
+      status: requestedStatus,
+      stage: statusToLegacyStage(requestedStatus)
+    };
+    if (requestedStatus === APPOINTMENT_STATUS.EN_ATTENTE) {
+      updates.checkedInAt = apt.checkedInAt || nowIso;
+    } else if (requestedStatus === APPOINTMENT_STATUS.EN_BUREAU) {
+      updates.calledAt = nowIso;
+      updates.callTime = new Date().toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
+    } else if (requestedStatus === APPOINTMENT_STATUS.TERMINE) {
+      updates.completedAt = nowIso;
+    } else if (requestedStatus === APPOINTMENT_STATUS.ANNULE) {
+      updates.cancelledAt = nowIso;
+      updates.cancelledBy = callerIsStaff ? (req.user?.role || 'DOCTOR') : 'PATIENT';
+    }
+
+    db.update('appointments', (a) => a.id === apt.id, updates);
+    const updated = toQueueProjection(db.findOne('appointments', (a) => a.id === apt.id));
+
+    const io = req.app.get('io');
+    if (io) {
+      if (requestedStatus === APPOINTMENT_STATUS.ANNULE && apt.doctorId && apt.time) {
+        emitSlotUpdate(io, {
+          doctorId: apt.doctorId,
+          dateIso: apt.dateIso || normalizeAppointmentDate(apt.date),
+          time: apt.time,
+          status: 'FREED'
+        });
+      }
+      io.emit('appointment:updated', { id: apt.id, updates });
+      io.emit('queue:updated', { doctorId: apt.doctorId, delayMinutes: db.get('delayMinutes') });
+    }
+
+    return res.json({ success: true, data: updated });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
 // PATCH /api/appointments/:id - Update status (Requires authentication; staff-only except patient self-cancel)
 router.patch('/:id', verifyToken, (req, res) => {
   try {
-    const { status, notes, patientName, patient, doctorId } = req.body;
+    const { status: rawStatus, stage: rawStage, notes, patientName, patient, doctorId } = req.body;
+    const canonicalStatus = (rawStatus || rawStage) ? normalizeAppointmentStatus(rawStatus || rawStage) : undefined;
+    const status = canonicalStatus;
     const callerIsStaff = isStaffCaller(req);
-    if (!callerIsStaff && status !== 'CANCELLED') {
+    if (!callerIsStaff && canonicalStatus !== APPOINTMENT_STATUS.ANNULE) {
       return res.status(403).json({ success: false, message: 'Accès réservé au praticien ou à l\'administrateur.' });
     }
     const targetId = req.params.id;
@@ -1280,51 +1343,26 @@ router.patch('/:id', verifyToken, (req, res) => {
       updates.cancelledBy = callerIsStaff ? (req.user?.role || 'DOCTOR') : 'PATIENT';
     }
 
+    if (canonicalStatus) {
+      updates.status = canonicalStatus;
+      updates.stage = statusToLegacyStage(canonicalStatus);
+      const nowIso = new Date().toISOString();
+      if (canonicalStatus === APPOINTMENT_STATUS.EN_ATTENTE && !apt?.checkedInAt) {
+        updates.checkedInAt = nowIso;
+      } else if (canonicalStatus === APPOINTMENT_STATUS.EN_BUREAU) {
+        updates.calledAt = updates.calledAt || nowIso;
+      } else if (canonicalStatus === APPOINTMENT_STATUS.TERMINE) {
+        updates.completedAt = updates.completedAt || nowIso;
+      }
+    }
+
     if (apt) {
       db.update('appointments', a => a.id === apt.id, updates);
     }
 
-    // 2. Synchronize queue collection (CRUCIAL for walk-in tickets, waiting room & live consultation)
-    const queue = db.get('queue') || [];
-    let queueChanged = false;
-    const lookupPatient = (targetPatient || apt?.patientName || apt?.patient || '').toLowerCase();
-
-    queue.forEach(qItem => {
-      const qPatientName = (qItem.patient || qItem.patientName || '').toLowerCase();
-      const matchId = targetId && (qItem.uuid === targetId || qItem.id === targetId || qItem.appointmentId === targetId);
-      const matchPatient = lookupPatient && (qPatientName === lookupPatient);
-      const matchDoctor = !doctorId || !qItem.doctorId || qItem.doctorId === doctorId || qItem.doctorId === 'doc-1';
-
-      if ((matchId || matchPatient) && matchDoctor) {
-        if (status === 'IN_CONSULTATION') {
-          qItem.stage = 'EN_CONSULTATION';
-          qItem.status = 'IN_CONSULTATION';
-          qItem.callTime = updates.callTime;
-          qItem.calledAt = updates.calledAt;
-          queueChanged = true;
-        } else if (status === 'COMPLETED') {
-          qItem.stage = 'TERMINE';
-          qItem.status = 'COMPLETED';
-          qItem.completedAt = updates.completedAt || new Date().toISOString();
-          queueChanged = true;
-        } else if (status === 'CANCELLED') {
-          qItem.stage = 'ANNULE';
-          qItem.status = 'CANCELLED';
-          queueChanged = true;
-        } else if (status === 'CONFIRMED') {
-          qItem.stage = 'SALLE_D_ATTENTE';
-          queueChanged = true;
-        }
-      }
-    });
-
-    if (queueChanged) {
-      db.save();
-    }
-
     const io = req.app.get('io');
     if (io) {
-      if (status === 'CANCELLED' && apt && apt.doctorId && apt.time) {
+      if (canonicalStatus === APPOINTMENT_STATUS.ANNULE && apt && apt.doctorId && apt.time) {
         emitSlotUpdate(io, {
           doctorId: apt.doctorId,
           dateIso: apt.dateIso || normalizeAppointmentDate(apt.date),
@@ -1333,7 +1371,7 @@ router.patch('/:id', verifyToken, (req, res) => {
         });
       }
       io.emit('appointment:updated', { id: targetId, updates });
-      io.emit('queue:updated', { queue: db.get('queue'), delayMinutes: db.get('delayMinutes') });
+      io.emit('queue:updated', { doctorId: apt?.doctorId || doctorId || null, delayMinutes: db.get('delayMinutes') });
     }
 
     return res.json({
@@ -1462,15 +1500,13 @@ router.all(['/:id', '/:id/cancel'], verifyToken, (req, res, next) => {
     }
   }
 
-  const wasAlreadyCancelled = apt.status === 'CANCELLED';
+  const wasAlreadyCancelled = normalizeAppointmentStatus(apt.status) === APPOINTMENT_STATUS.ANNULE;
   db.update('appointments', a => a.id === apt.id, {
-    status: 'CANCELLED',
+    status: APPOINTMENT_STATUS.ANNULE,
+    stage: 'ANNULE',
     cancelledAt: new Date().toISOString(),
     cancelledBy: callerIsStaff ? (req.user?.role || 'DOCTOR') : 'PATIENT'
   });
-
-  // Remove from queue if present
-  db.remove('queue', q => (q.patient === apt.patientName && q.ticket === apt.ticketNumber) || (q.patient === apt.patientName && q.time === apt.time));
 
   // Notify doctor by email when a patient cancels their appointment
   let doctorNotifiedByEmail = false;
@@ -1480,7 +1516,7 @@ router.all(['/:id', '/:id/cancel'], verifyToken, (req, res, next) => {
 
   const io = req.app.get('io');
   if (io) {
-    io.emit('queue:updated', { queue: db.get('queue'), delayMinutes: db.get('delayMinutes') });
+    io.emit('queue:updated', { doctorId: apt.doctorId || 'doc-1', delayMinutes: db.get('delayMinutes') });
     io.emit('appointment:cancelled', {
       id: req.params.id,
       doctorId: apt.doctorId || 'doc-1',

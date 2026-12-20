@@ -167,7 +167,11 @@ async function initSchema() {
       { table: 'users', column: 'stamp', def: 'LONGTEXT AFTER signature_data' },
       { table: 'users', column: 'stamp_data', def: 'LONGTEXT AFTER stamp' },
       { table: 'users', column: 'secretary_permissions', def: 'TEXT NULL' },
-      { table: 'users', column: 'account_status', def: "VARCHAR(20) NOT NULL DEFAULT 'ACTIVE'" }
+      { table: 'users', column: 'account_status', def: "VARCHAR(20) NOT NULL DEFAULT 'ACTIVE'" },
+      { table: 'appointments', column: 'queue_position', def: 'INT NULL' },
+      { table: 'appointments', column: 'checked_in_at', def: 'DATETIME(3) NULL' },
+      { table: 'appointments', column: 'called_at', def: 'DATETIME(3) NULL' },
+      { table: 'appointments', column: 'completed_at', def: 'DATETIME(3) NULL' }
     ];
     for (const mig of stampMigrations) {
       const [cols] = await conn.query(
@@ -179,6 +183,25 @@ async function initSchema() {
         console.log(`✅ [MySQL] Added column ${mig.table}.${mig.column}`);
       }
     }
+
+    // Normalize legacy appointment statuses to the 4 canonical cabinet states (+ ANNULE)
+    await conn.query(`
+      UPDATE appointments
+         SET status = CASE
+           WHEN UPPER(TRIM(COALESCE(status, ''))) IN ('CONFIRMED', 'CONFIRME', 'PENDING', 'SCHEDULED', 'BOOKED', 'NOT_ON_CABINE', '') THEN 'NOT_ON_CABINET'
+           WHEN UPPER(TRIM(status)) IN ('WAITING', 'EN_ATTENTE', 'ON_ATTENDE', 'ON_ATTENTE', 'SALLE_D_ATTENTE', 'ARRIVE', 'ARRIVED') THEN 'EN_ATTENTE'
+           WHEN UPPER(TRIM(status)) IN ('IN_CONSULTATION', 'EN_CONSULTATION', 'IN_PROGRESS', 'EN_BUREAU', 'ON_BUREAU') THEN 'EN_BUREAU'
+           WHEN UPPER(TRIM(status)) IN ('COMPLETED', 'TERMINE', 'TERMINÉ', 'DONE', 'FINISHED') THEN 'TERMINE'
+           WHEN UPPER(TRIM(status)) IN ('CANCELLED', 'CANCELED', 'ANNULE', 'ANNULÉ') THEN 'ANNULE'
+           ELSE 'NOT_ON_CABINET'
+         END
+       WHERE status IS NULL
+          OR status NOT IN ('NOT_ON_CABINET', 'EN_ATTENTE', 'EN_BUREAU', 'TERMINE', 'ANNULE');
+    `);
+
+    // Drop legacy standalone `queue` table now that waiting room & bureau states live directly on `appointments`
+    await conn.query('DROP TABLE IF EXISTS `queue`;');
+    console.log('✅ [MySQL] Unified queue into appointments & dropped legacy `queue` table.');
 
     // Ensure checkout_handoffs table exists for real-time Doctor -> Secretary billing handoff
     await conn.query(`

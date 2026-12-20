@@ -97,29 +97,24 @@ function setIdempotentResponse(key, status, body) {
  * cancellations or deletions never cause duplicate ticket numbers.
  */
 function allocateDailyTicket(db, doctorId, doctorName, targetDateIso) {
-  const currentQueue = db.get('queue') || [];
+  const currentApts = db.get('appointments') || [];
   let maxRank = 0;
 
-  for (const q of currentQueue) {
+  for (const a of currentApts) {
     const matchDoc =
-      (doctorId && q.doctorId === doctorId) ||
-      (doctorName && q.doctor === doctorName);
+      (doctorId && String(a.doctorId || a.doctor_id) === String(doctorId)) ||
+      (doctorName && (a.doctorName === doctorName || a.doctor === doctorName));
     if (!matchDoc) continue;
 
-    const qDate =
-      q.dateIso ||
-      (q.createdAt ? String(q.createdAt).slice(0, 10) : null) ||
-      (q.uuid
-        ? (() => {
-            const ts = parseInt(String(q.uuid).replace(/\D/g, ''), 10);
-            return ts ? new Date(ts).toISOString().slice(0, 10) : null;
-          })()
-        : null);
-    if (qDate !== targetDateIso) continue;
+    const aDate =
+      a.dateIso ||
+      a.date_iso ||
+      (a.createdAt ? String(a.createdAt).slice(0, 10) : null);
+    if (aDate !== targetDateIso) continue;
 
     const numericRank =
-      Number(q.rank) ||
-      parseInt(String(q.ticket || q.ticketNumber || '').replace(/\D/g, ''), 10) ||
+      Number(a.queuePosition ?? a.queue_position ?? a.rank) ||
+      parseInt(String(a.ticketNumber || a.ticket_number || a.ticket || '').replace(/\D/g, ''), 10) ||
       0;
     if (numericRank > maxRank) maxRank = numericRank;
   }

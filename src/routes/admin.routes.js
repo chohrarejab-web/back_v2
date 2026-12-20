@@ -33,8 +33,8 @@ router.get('/verify-session', (req, res) => {
 router.get('/stats', (req, res) => {
   const users = db.get('users');
   const doctors = db.get('doctors');
-  const queue = db.get('queue');
-  const appointments = db.get('appointments');
+  const appointments = db.get('appointments') || [];
+  const queue = appointments.filter(a => a.status === 'EN_ATTENTE' || a.status === 'EN_BUREAU');
   const requests = db.get('praticienRequests');
   const patientHealthRecords = db.get('patientHealthRecords');
   const prescriptions = db.get('prescriptions');
@@ -95,8 +95,8 @@ router.get('/stats', (req, res) => {
 router.get('/analytics', (req, res) => {
   const users = db.get('users') || [];
   const doctors = db.get('doctors') || [];
-  const queue = db.get('queue') || [];
   const appointments = db.get('appointments') || [];
+  const queue = appointments.filter(a => a.status === 'EN_ATTENTE' || a.status === 'EN_BUREAU');
   const requests = db.get('praticienRequests') || [];
   const prescriptions = db.get('prescriptions') || [];
   const patientHealthRecords = db.get('patientHealthRecords') || [];
@@ -336,7 +336,6 @@ router.get('/database/dump', (req, res) => {
     data: {
       users: safeUsers,
       doctors: db.get('doctors'),
-      queue: db.get('queue'),
       patientHealthRecords: db.get('patientHealthRecords'),
       prescriptions: db.get('prescriptions'),
       claims: db.get('claims'),

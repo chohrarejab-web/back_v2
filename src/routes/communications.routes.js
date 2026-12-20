@@ -119,7 +119,7 @@ router.get('/patients', (req, res) => {
   try {
     const { doctorId = 'doc-1' } = req.query;
     const appointments = db.get('appointments') || [];
-    const queue = db.get('queue') || [];
+    const queue = appointments.filter(a => a.status === 'EN_ATTENTE' || a.status === 'EN_BUREAU');
     const users = db.get('users') || [];
 
     const patientMap = new Map();
@@ -403,7 +403,12 @@ router.post('/reply', (req, res) => {
 router.post('/broadcast-delay', (req, res) => {
   try {
     const { doctorId = 'doc-1', doctorName = 'Dr. Selim Ben Ali', minutes = 15, reason = '', channel = 'all' } = req.body;
-    const queue = (db.get('queue') || []).filter(item => (!doctorId || item.doctorId === doctorId) && item.stage !== 'TERMINE');
+    const todayIso = new Date().toISOString().slice(0, 10);
+    const queue = (db.get('appointments') || []).filter(item =>
+      (!doctorId || String(item.doctorId) === String(doctorId)) &&
+      (item.status === 'EN_ATTENTE' || item.status === 'EN_BUREAU') &&
+      (!item.dateIso || item.dateIso === todayIso)
+    );
 
     if (!queue.length) {
       return res.json({

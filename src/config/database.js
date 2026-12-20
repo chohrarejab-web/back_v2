@@ -3,6 +3,7 @@ const path = require('path');
 const bcrypt = require('bcryptjs');
 const mysqlDb = require('./mysql');
 const { toMySqlDate, parseJsonSafe } = mysqlDb;
+const { normalizeAppointmentStatus, statusToLegacyStage } = require('../utils/appointmentStatus');
 
 const DB_FILE = fs.existsSync(path.join(__dirname, '..', '..', '..', 'data', 'database.json')) ? path.join(__dirname, '..', '..', '..', 'data', 'database.json') : path.join(__dirname, '..', '..', 'data', 'database.json');
 
@@ -76,7 +77,6 @@ function getSeedData() {
     users: initialUsers,
     doctors: [],
     appointments: [],
-    queue: [],
     delayMinutes: 0,
     patientHealthRecords: [],
     medicalDocuments: [],
@@ -172,6 +172,7 @@ class Database {
       if (aRes.rows && aRes.rows.length) {
         this.data.appointments = aRes.rows.map(a => {
           const billing = parseJsonSafe(a.billing_details || a.billingDetails, null);
+          const canonicalStatus = normalizeAppointmentStatus(a.status);
           return {
             ...a,
             ...(billing && typeof billing === 'object' ? {
@@ -199,24 +200,14 @@ class Database {
             doctorId: a.doctor_id,
             doctorName: a.doctor_name,
             ticketNumber: a.ticket_number,
+            queuePosition: a.queue_position ?? null,
+            checkedInAt: toIso(a.checked_in_at),
+            calledAt: toIso(a.called_at),
+            completedAt: toIso(a.completed_at) || billing?.completedAt || null,
+            status: canonicalStatus,
+            stage: statusToLegacyStage(canonicalStatus),
             createdAt: toIso(a.created_at),
             dateIso: a.date_iso || a.dateIso || null
-          };
-        });
-      }
-
-      const qRes = await mysqlDb.query('SELECT * FROM queue;');
-      if (qRes.rows && qRes.rows.length) {
-        this.data.queue = qRes.rows.map(q => {
-          const payload = parseJsonSafe(q.payload, {});
-          return {
-            ...payload,
-            ...q,
-            payload: undefined,
-            doctorId: q.doctor_id || payload.doctorId,
-            ticketNumber: q.ticket_number || payload.ticketNumber || payload.ticket,
-            patientName: q.patient_name || payload.patientName || payload.patient,
-            createdAt: toIso(q.created_at)
           };
         });
       }
@@ -593,29 +584,39 @@ class Database {
         }
       } else if (collection === 'appointments') {
         if (action === 'insert' || action === 'update') {
+          const canonicalStatus = normalizeAppointmentStatus(item.status || item.stage);
           await mysqlDb.query(
-            `INSERT INTO appointments (id, patient_id, patient_name, patient_phone, doctor_id, doctor_name, specialty, date, date_iso, time, type, fee, ticket_number, status, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            `INSERT INTO appointments (id, patient_id, patient_name, patient_phone, doctor_id, doctor_name, specialty, date, date_iso, time, type, fee, ticket_number, queue_position, checked_in_at, called_at, completed_at, status, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON DUPLICATE KEY UPDATE
                status = VALUES(status),
                time = VALUES(time),
                date = VALUES(date),
-               date_iso = VALUES(date_iso);`,
+               date_iso = VALUES(date_iso),
+               ticket_number = COALESCE(VALUES(ticket_number), ticket_number),
+               queue_position = COALESCE(VALUES(queue_position), queue_position),
+               checked_in_at = COALESCE(VALUES(checked_in_at), checked_in_at),
+               called_at = COALESCE(VALUES(called_at), called_at),
+               completed_at = COALESCE(VALUES(completed_at), completed_at);`,
             [
               item.id,
-              item.patientId,
-              item.patientName,
+              item.patientId || null,
+              item.patientName || 'Patient',
               item.patientPhone || null,
               item.doctorId,
-              item.doctorName,
+              item.doctorName || null,
               item.specialty || null,
-              item.date,
+              item.date || null,
               item.dateIso || item.date_iso || null,
-              item.time,
+              item.time || null,
               item.type || 'PRESENTIEL',
               item.fee || '70 TND',
-              item.ticketNumber || null,
-              item.status || 'CONFIRMED',
+              item.ticketNumber || item.ticket || null,
+              item.queuePosition !== undefined && item.queuePosition !== null ? Number(item.queuePosition) : null,
+              toMySqlDate(item.checkedInAt || item.checked_in_at) || null,
+              toMySqlDate(item.calledAt || item.called_at) || null,
+              toMySqlDate(item.completedAt || item.completed_at) || null,
+              canonicalStatus,
               toMySqlDate(item.createdAt) || new Date()
             ]
           );
@@ -749,32 +750,6 @@ class Database {
               toMySqlDate(item.createdAt) || new Date()
             ]
           );
-        }
-      } else if (collection === 'queue') {
-        if (action === 'insert' || action === 'update') {
-          const qId = item.id || item.uuid || `q-${Date.now()}`;
-          await mysqlDb.query(
-            `INSERT INTO queue (id, doctor_id, ticket_number, patient_name, status, position, estimated_wait_minutes, payload, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-             ON DUPLICATE KEY UPDATE
-               status = VALUES(status),
-               position = VALUES(position),
-               estimated_wait_minutes = VALUES(estimated_wait_minutes),
-               payload = VALUES(payload);`,
-            [
-              qId,
-              item.doctorId || null,
-              item.ticketNumber || item.ticket || null,
-              item.patientName || item.patient || null,
-              item.status || item.stage || 'WAITING',
-              Number(item.position || item.rank) || 1,
-              Number(item.estimatedWaitMinutes) || 15,
-              JSON.stringify(item),
-              toMySqlDate(item.createdAt) || new Date()
-            ]
-          );
-        } else if (action === 'remove') {
-          await mysqlDb.query(`DELETE FROM queue WHERE id = ?;`, [item.id || item.uuid]);
         }
       } else if (collection === 'prescriptions') {
         if (action === 'insert' || action === 'update') {
@@ -1127,27 +1102,34 @@ class Database {
   }
 
   async insertAppointmentAtomic(item) {
+    const canonicalStatus = normalizeAppointmentStatus(item.status || item.stage);
+    item.status = canonicalStatus;
+    item.stage = statusToLegacyStage(canonicalStatus);
     if (mysqlDb.isMysqlConnected()) {
       const normalizedDateIso = item.dateIso || item.date_iso || null;
       try {
         await mysqlDb.query(
-          `INSERT INTO appointments (id, patient_id, patient_name, patient_phone, doctor_id, doctor_name, specialty, date, date_iso, time, type, fee, ticket_number, status, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
+          `INSERT INTO appointments (id, patient_id, patient_name, patient_phone, doctor_id, doctor_name, specialty, date, date_iso, time, type, fee, ticket_number, queue_position, checked_in_at, called_at, completed_at, status, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
           [
             item.id,
-            item.patientId,
-            item.patientName,
+            item.patientId || null,
+            item.patientName || 'Patient',
             item.patientPhone || null,
             item.doctorId,
-            item.doctorName,
+            item.doctorName || null,
             item.specialty || null,
-            item.date,
+            item.date || null,
             normalizedDateIso,
-            item.time,
+            item.time || null,
             item.type || 'PRESENTIEL',
             item.fee || '70 TND',
-            item.ticketNumber || null,
-            item.status || 'CONFIRMED',
+            item.ticketNumber || item.ticket || null,
+            item.queuePosition !== undefined && item.queuePosition !== null ? Number(item.queuePosition) : null,
+            toMySqlDate(item.checkedInAt || item.checked_in_at) || null,
+            toMySqlDate(item.calledAt || item.called_at) || null,
+            toMySqlDate(item.completedAt || item.completed_at) || null,
+            canonicalStatus,
             toMySqlDate(item.createdAt) || new Date()
           ]
         );

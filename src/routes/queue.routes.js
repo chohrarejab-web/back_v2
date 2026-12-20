@@ -4,6 +4,12 @@ const { verifyToken, optionalToken, requireRole } = require('../middleware/auth'
 const { maskName } = require('../middleware/security.middleware');
 const { validateBody } = require('../middleware/validate.middleware');
 const { broadcastNotification } = require('./notifications.routes');
+const {
+  APPOINTMENT_STATUS,
+  normalizeAppointmentStatus,
+  statusToLegacyStage,
+  toQueueProjection
+} = require('../utils/appointmentStatus');
 
 const router = express.Router();
 
@@ -15,93 +21,68 @@ function getTodayIso() {
   return `${year}-${month}-${day}`;
 }
 
-function getItemDate(item) {
-  if (item.dateIso) return item.dateIso;
-  if (item.createdAt) return item.createdAt.slice(0, 10);
-  if (item.uuid) {
-    const ts = parseInt(String(item.uuid).replace(/\D/g, ''), 10);
-    if (ts > 1000000000000) return new Date(ts).toISOString().slice(0, 10);
-  }
+function getAptDateIso(apt) {
+  if (!apt) return null;
+  if (apt.dateIso && /^\d{4}-\d{2}-\d{2}/.test(String(apt.dateIso))) return String(apt.dateIso).slice(0, 10);
+  if (apt.date_iso && /^\d{4}-\d{2}-\d{2}/.test(String(apt.date_iso))) return String(apt.date_iso).slice(0, 10);
+  if (apt.createdAt && /^\d{4}-\d{2}-\d{2}/.test(String(apt.createdAt))) return String(apt.createdAt).slice(0, 10);
   return null;
 }
 
-function autoArchivePastQueue() {
+// Auto-archive past-day EN_ATTENTE / EN_BUREAU appointments as TERMINE so yesterday never bleeds into today
+function autoArchivePastAppointments() {
   const todayIso = getTodayIso();
-  const rawQueue = db.get('queue') || [];
+  const apts = db.get('appointments') || [];
   let modified = false;
 
-  rawQueue.forEach(item => {
-    const itemDate = getItemDate(item);
-    if (!item.dateIso && itemDate) {
-      item.dateIso = itemDate;
-      modified = true;
-    }
-    // If the queue item is from a past day and still active in waiting room or consultation,
-    // automatically archive it as completed (TERMINE) so it never bleeds into today's queue
-    if (itemDate && itemDate < todayIso && (item.stage === 'SALLE_D_ATTENTE' || item.stage === 'ARRIVE' || item.stage === 'EN_CONSULTATION')) {
-      item.stage = 'TERMINE';
+  apts.forEach((apt) => {
+    const st = normalizeAppointmentStatus(apt.status || apt.stage);
+    const aptDate = getAptDateIso(apt);
+    if (aptDate && aptDate < todayIso && (st === APPOINTMENT_STATUS.EN_ATTENTE || st === APPOINTMENT_STATUS.EN_BUREAU)) {
+      db.update('appointments', (a) => a.id === apt.id, {
+        status: APPOINTMENT_STATUS.TERMINE,
+        stage: 'TERMINE',
+        completedAt: apt.completedAt || new Date().toISOString()
+      });
       modified = true;
     }
   });
 
-  if (modified) {
-    db.set('queue', rawQueue);
-  }
-  return rawQueue;
+  if (modified) db.save();
 }
 
-// GET /api/queue (masks patient PII for unauthenticated visitors; full details for authenticated staff)
-router.get('/', optionalToken, (req, res) => {
-  autoArchivePastQueue();
-  const doctorId = req.query.doctorId;
-  const todayOnly = req.query.todayOnly === 'true';
+function getTodayCabinetQueue(doctorId = null) {
   const todayIso = getTodayIso();
-  const rawQueue = db.get('queue') || [];
-  const dbApts = db.get('appointments') || [];
-
-  // Reconcile: ensure queue items whose appointments are COMPLETED or CANCELLED are never stuck EN_CONSULTATION
-  let modified = false;
-  rawQueue.forEach(item => {
-    if (item.stage === 'EN_CONSULTATION') {
-      const matchApt = dbApts.find(a => 
-        (a.id === item.uuid || a.id === item.id || a.id === item.appointmentId || a.patientName === item.patient || a.patient === item.patient) &&
-        (a.status === 'COMPLETED' || a.stage === 'TERMINE' || a.status === 'CANCELLED')
-      );
-      if (matchApt) {
-        item.stage = matchApt.status === 'CANCELLED' ? 'ANNULE' : 'TERMINE';
-        item.status = matchApt.status;
-        modified = true;
+  const apts = db.get('appointments') || [];
+  return apts
+    .filter((a) => {
+      if (doctorId && String(a.doctorId || a.doctor_id) !== String(doctorId)) return false;
+      const st = normalizeAppointmentStatus(a.status || a.stage);
+      if (st !== APPOINTMENT_STATUS.EN_ATTENTE && st !== APPOINTMENT_STATUS.EN_BUREAU) return false;
+      const aptDate = getAptDateIso(a);
+      return !aptDate || aptDate === todayIso;
+    })
+    .map(toQueueProjection)
+    .sort((a, b) => {
+      const ca = a.checkedInAt || a.createdAt || '';
+      const cb = b.checkedInAt || b.createdAt || '';
+      if (ca && cb && ca !== cb) return String(ca).localeCompare(String(cb));
+      if (a.queuePosition && b.queuePosition && a.queuePosition !== b.queuePosition) {
+        return a.queuePosition - b.queuePosition;
       }
-    }
-  });
-  if (modified) {
-    db.set('queue', rawQueue);
-    db.save();
-  }
-
-  let queue = doctorId ? rawQueue.filter(item => item.doctorId === doctorId) : rawQueue;
-  if (todayOnly) {
-    queue = queue.filter(item => {
-      const itemDate = getItemDate(item);
-      return !itemDate || itemDate === todayIso;
+      return String(a.time || '09:00').localeCompare(String(b.time || '09:00'));
     });
-  }
+}
 
-  // Count strictly today's active waiting room patients for this doctor
-  const waitingTodayQueue = (doctorId ? rawQueue.filter(item => item.doctorId === doctorId) : rawQueue).filter(item => {
-    const itemDate = getItemDate(item);
-    const isToday = !itemDate || itemDate === todayIso;
-    return isToday && (item.stage === 'SALLE_D_ATTENTE' || item.stage === 'ARRIVE');
-  });
+// GET /api/queue - Live Salle d'Attente & Bureau state derived 100% from `appointments`
+router.get('/', optionalToken, (req, res) => {
+  autoArchivePastAppointments();
+  const doctorId = req.query.doctorId || null;
+  const queue = getTodayCabinetQueue(doctorId);
 
-  // Sort FIFO: strictly arrival order (lowest rank or earliest creation first)
-  queue = [...queue].sort((a, b) => {
-    if (a.rank && b.rank && a.rank !== b.rank) return a.rank - b.rank;
-    const tA = a.createdAt ? new Date(a.createdAt).getTime() : (parseInt(String(a.uuid || '').replace(/\D/g, ''), 10) || 0);
-    const tB = b.createdAt ? new Date(b.createdAt).getTime() : (parseInt(String(b.uuid || '').replace(/\D/g, ''), 10) || 0);
-    if (tA && tB && tA !== tB) return tA - tB;
-    return 0;
-  });
+  const waitingToday = queue.filter((item) => item.status === APPOINTMENT_STATUS.EN_ATTENTE);
+  const inBureau = queue.find((item) => item.status === APPOINTMENT_STATUS.EN_BUREAU) || null;
+
   const doctorDelays = db.get('doctorDelays') || {};
   let delayMinutes = 0;
   let delayReason = '';
@@ -113,15 +94,11 @@ router.get('/', optionalToken, (req, res) => {
       delayReason = doctorDelays[doctorId].reason || '';
       delayUpdatedAt = doctorDelays[doctorId].updatedAt || delayUpdatedAt;
     } else {
-      const doc = db.findOne('doctors', d => d.id === doctorId || d.uuid === doctorId);
+      const doc = db.findOne('doctors', (d) => d.id === doctorId || d.uuid === doctorId);
       if (doc && typeof doc.delayMinutes === 'number') {
         delayMinutes = doc.delayMinutes;
         delayReason = doc.delayReason || '';
         delayUpdatedAt = doc.delayUpdatedAt || delayUpdatedAt;
-      } else {
-        // Strict isolation: if this doctor has not explicitly set a delay, default to 0 (à l'heure)
-        delayMinutes = 0;
-        delayReason = '';
       }
     }
   } else {
@@ -133,15 +110,17 @@ router.get('/', optionalToken, (req, res) => {
   const callerRole = (req.user?.role || '').toUpperCase();
   const isAdmin = callerRole === 'ADMIN' || callerRole === 'SUPER_ADMIN';
   const isDoctorStaff = ['DOCTOR', 'PRATICIEN', 'SECRETAIRE', 'SECRETARY'].includes(callerRole);
-  // Strict tenant isolation: only unmask patient PII if caller is ADMIN or staff of THIS exact doctorId
   const isOwnCabinetStaff = isAdmin || (isDoctorStaff && req.user?.doctorId && (!doctorId || String(req.user.doctorId) === String(doctorId)));
-  const safeQueue = isOwnCabinetStaff ? queue : queue.map(item => ({
-    ...item,
-    patient: maskName(item.patient || item.patientName),
-    patientName: maskName(item.patientName || item.patient),
-    patientPhone: undefined,
-    phone: undefined
-  }));
+
+  const safeQueue = isOwnCabinetStaff
+    ? queue
+    : queue.map((item) => ({
+        ...item,
+        patient: maskName(item.patient || item.patientName),
+        patientName: maskName(item.patientName || item.patient),
+        patientPhone: undefined,
+        phone: undefined
+      }));
 
   res.json({
     success: true,
@@ -149,16 +128,17 @@ router.get('/', optionalToken, (req, res) => {
     delayMinutes,
     delayReason,
     delayUpdatedAt,
-    count: waitingTodayQueue.length,
-    waitingCount: waitingTodayQueue.length,
+    count: waitingToday.length,
+    waitingCount: waitingToday.length,
+    inBureau: isOwnCabinetStaff ? inBureau : (inBureau ? { ...inBureau, patient: maskName(inBureau.patient), patientName: maskName(inBureau.patientName), patientPhone: undefined, phone: undefined } : null),
     totalHistoryCount: safeQueue.length,
     data: safeQueue,
-    queue: safeQueue
+    queue: safeQueue,
+    appointments: safeQueue
   });
 });
 
 // POST /api/queue/delay - Doctor or Secretary signals a delay (Staff only)
-// minutes: 0 = on time, -1 = unspecified delay (no precise time), 1..1440 = exact minutes
 router.post('/delay', verifyToken, requireRole('DOCTOR', 'PRATICIEN', 'SECRETAIRE', 'SECRETARY', 'ADMIN', 'SUPER_ADMIN'), validateBody({ minutes: { type: 'number', min: -1, max: 1440 } }), (req, res) => {
   const minutes = (req.body.minutes !== undefined) ? req.body.minutes : ((req.body.delayMinutes !== undefined) ? req.body.delayMinutes : 0);
   const parsed = parseInt(minutes, 10);
@@ -189,8 +169,7 @@ router.post('/delay', verifyToken, requireRole('DOCTOR', 'PRATICIEN', 'SECRETAIR
   if (!db.data.doctorDelays) db.data.doctorDelays = {};
   db.data.doctorDelays[doctorId] = { minutes: val, reason: cleanReason, updatedAt: nowIso };
 
-  // Sync to doctor object in database
-  const doc = db.findOne('doctors', d => d.id === doctorId || d.uuid === doctorId);
+  const doc = db.findOne('doctors', (d) => d.id === doctorId || d.uuid === doctorId);
   let docDisplayName = 'Le cabinet médical';
   if (doc) {
     doc.delayMinutes = val;
@@ -201,7 +180,6 @@ router.post('/delay', verifyToken, requireRole('DOCTOR', 'PRATICIEN', 'SECRETAIR
     }
   }
 
-  // Only sync platform-level delay if this is the primary doctor (doc-1)
   if (doctorId === 'doc-1') {
     db.data.delayMinutes = val;
     db.data.delayReason = cleanReason;
@@ -212,21 +190,17 @@ router.post('/delay', verifyToken, requireRole('DOCTOR', 'PRATICIEN', 'SECRETAIR
 
   const io = req.app.get('io');
   if (io) {
-    const payload = { 
-      doctorId, 
-      delayMinutes: val, 
-      minutes: val, 
+    const payload = {
+      doctorId,
+      delayMinutes: val,
+      minutes: val,
       delayReason: cleanReason,
       reason: cleanReason,
       updatedAt: nowIso,
       doctorName: docDisplayName
     };
-    
-    // Targeted socket emits to doctor's dedicated rooms
     io.to(`doctor:${doctorId}`).emit('queue:delay', payload);
     io.to(`cabinet:${doctorId}`).emit('queue:delay', payload);
-
-    // Broadcast with doctorId attached so subscribers can filter per doctor
     io.emit('queue:delay', payload);
     io.emit('queue:update', { doctorId, delayMinutes: val, minutes: val, delayReason: cleanReason, updatedAt: nowIso });
     io.emit('queue:updated', { doctorId, delayMinutes: val, minutes: val, delayReason: cleanReason, updatedAt: nowIso });
@@ -241,8 +215,8 @@ router.post('/delay', verifyToken, requireRole('DOCTOR', 'PRATICIEN', 'SECRETAIR
       title: isDelayed ? `Avis de Retard - ${docDisplayName}` : `${docDisplayName} à l'heure`,
       message: val === -1
         ? `${docDisplayName} accuse actuellement un retard (durée non précisée)${reasonSuffix}. Vous serez informé dès que possible.`
-        : val > 0 
-          ? `${docDisplayName} a signalé un retard temporaire estimé à ${formattedDelay}${reasonSuffix}.` 
+        : val > 0
+          ? `${docDisplayName} a signalé un retard temporaire estimé à ${formattedDelay}${reasonSuffix}.`
           : `${docDisplayName} fonctionne à l'heure exacte. Aucun retard.`,
       category: 'queue',
       actionUrl: '/patient/dashboard'
@@ -257,8 +231,8 @@ router.post('/delay', verifyToken, requireRole('DOCTOR', 'PRATICIEN', 'SECRETAIR
     title: isDelayed ? `Retard Praticien Signalé (${docDisplayName})` : `${docDisplayName} à l'heure`,
     message: val === -1
       ? `${docDisplayName} signale un retard de durée indéterminée${reasonSuffix}.`
-      : val > 0 
-        ? `${docDisplayName} a accusé un retard de ${formattedDelay}${reasonSuffix} sur son planning de consultations.` 
+      : val > 0
+        ? `${docDisplayName} a accusé un retard de ${formattedDelay}${reasonSuffix} sur son planning de consultations.`
         : `${docDisplayName} est à l'heure exacte.`,
     category: 'queue'
   });
@@ -277,54 +251,58 @@ router.post('/delay', verifyToken, requireRole('DOCTOR', 'PRATICIEN', 'SECRETAIR
   });
 });
 
-// POST /api/queue/call-next - Call next patient ticket (Staff only)
+// POST /api/queue/call-next - Promote first EN_ATTENTE appointment of today to EN_BUREAU
 router.post('/call-next', verifyToken, requireRole('DOCTOR', 'PRATICIEN', 'SECRETAIRE', 'SECRETARY', 'ADMIN', 'SUPER_ADMIN'), (req, res) => {
-  const doctorId = req.body?.doctorId || req.query?.doctorId;
-  let queue = db.get('queue') || [];
-  let doctorQueue = doctorId ? queue.filter(item => item.doctorId === doctorId) : queue;
-  if (!doctorQueue.length) {
-    return res.status(400).json({ success: false, message: 'La file d\'attente est vide.' });
+  autoArchivePastAppointments();
+  const doctorId = req.body?.doctorId || req.query?.doctorId || req.user?.doctorId || null;
+  const nowIso = new Date().toISOString();
+  const nowHM = new Date().toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
+
+  const currentQueue = getTodayCabinetQueue(doctorId);
+  const waitingCandidates = currentQueue.filter((item) => item.status === APPOINTMENT_STATUS.EN_ATTENTE);
+  const nextPatient = waitingCandidates[0];
+
+  if (!nextPatient) {
+    return res.json({
+      success: true,
+      message: 'Tous les patients en attente ont été consultés !',
+      calledPatient: null,
+      queue: currentQueue
+    });
   }
 
-  // Any currently in consultation becomes COMPLETED for this doctor
-  queue.forEach(item => {
-    if ((!doctorId || item.doctorId === doctorId) && item.stage === 'EN_CONSULTATION') {
-      item.stage = 'TERMINE';
+  // Move any currently EN_BUREAU appointment for this doctor to TERMINE
+  currentQueue.forEach((item) => {
+    if (item.status === APPOINTMENT_STATUS.EN_BUREAU) {
+      db.update('appointments', (a) => a.id === item.id, {
+        status: APPOINTMENT_STATUS.TERMINE,
+        stage: 'TERMINE',
+        completedAt: nowIso
+      });
     }
   });
 
-  // Find first patient waiting for this doctor TODAY (FIFO: earliest arrival / lowest rank first)
-  const todayIso = getTodayIso();
-  const waitingCandidates = doctorQueue
-    .filter(item => {
-      const itemDate = getItemDate(item);
-      const isToday = !itemDate || itemDate === todayIso;
-      return isToday && (item.stage === 'SALLE_D_ATTENTE' || item.stage === 'ARRIVE');
-    })
-    .sort((a, b) => {
-      if (a.rank && b.rank && a.rank !== b.rank) return a.rank - b.rank;
-      const tA = a.createdAt ? new Date(a.createdAt).getTime() : (parseInt(String(a.uuid || '').replace(/\D/g, ''), 10) || 0);
-      const tB = b.createdAt ? new Date(b.createdAt).getTime() : (parseInt(String(b.uuid || '').replace(/\D/g, ''), 10) || 0);
-      if (tA && tB && tA !== tB) return tA - tB;
-      return 0;
-    });
-  const nextPatient = waitingCandidates[0];
-  if (!nextPatient) {
-    return res.json({ success: true, message: 'Tous les patients ont été consultés !', queue: doctorQueue });
-  }
+  // Move next EN_ATTENTE appointment to EN_BUREAU
+  db.update('appointments', (a) => a.id === nextPatient.id, {
+    status: APPOINTMENT_STATUS.EN_BUREAU,
+    stage: 'EN_CONSULTATION',
+    callTime: nowHM,
+    calledAt: nowIso
+  });
 
-  nextPatient.stage = 'EN_CONSULTATION';
-  db.set('queue', queue);
+  const updatedNext = toQueueProjection(db.findOne('appointments', (a) => a.id === nextPatient.id));
+  const refreshedQueue = getTodayCabinetQueue(doctorId);
 
   const io = req.app.get('io');
   if (io) {
     const docDelays = db.data.doctorDelays || {};
     const currentDocDelay = doctorId ? (docDelays[doctorId]?.minutes ?? 0) : (db.data?.delayMinutes || 0);
-    io.emit('queue:called', { patient: nextPatient, doctorId });
-    io.emit('queue:updated', { queue, delayMinutes: currentDocDelay, doctorId });
+    io.emit('appointment:updated', { id: updatedNext.id, updates: { status: APPOINTMENT_STATUS.EN_BUREAU, stage: 'EN_CONSULTATION', calledAt: nowIso } });
+    io.emit('queue:called', { patient: updatedNext, doctorId });
+    io.emit('queue:updated', { queue: refreshedQueue, delayMinutes: currentDocDelay, doctorId });
     if (doctorId) {
       io.to(`doctor:${doctorId}`).emit('queue:init', {
-        queue: queue.filter(item => item.doctorId === doctorId),
+        queue: refreshedQueue,
         delayMinutes: currentDocDelay,
         doctorId
       });
@@ -333,21 +311,21 @@ router.post('/call-next', verifyToken, requireRole('DOCTOR', 'PRATICIEN', 'SECRE
 
   broadcastNotification(io, {
     space: 'patient',
-    doctorId: doctorId || nextPatient.doctorId || null,
-    patientId: nextPatient.patientId || nextPatient.userId || null,
-    patientName: nextPatient.patient || nextPatient.patientName || null,
+    doctorId: doctorId || updatedNext.doctorId || null,
+    patientId: updatedNext.patientId || updatedNext.bookerId || null,
+    patientName: updatedNext.patientName || null,
     icon: '📢',
     title: 'Votre Tour en Consultation',
-    message: `Patient ${nextPatient.patient} (${nextPatient.ticket}), veuillez vous présenter en salle de consultation.`,
+    message: `Patient ${updatedNext.patientName}${updatedNext.ticketNumber ? ` (${updatedNext.ticketNumber})` : ''}, veuillez vous présenter au bureau du médecin.`,
     category: 'queue',
     actionUrl: '/patient/dashboard'
   });
 
   res.json({
     success: true,
-    message: `Patient ${nextPatient.patient} (${nextPatient.ticket}) appelé en consultation !`,
-    calledPatient: nextPatient,
-    queue: doctorId ? queue.filter(item => item.doctorId === doctorId) : queue
+    message: `Patient ${updatedNext.patientName} appelé au bureau !`,
+    calledPatient: updatedNext,
+    queue: refreshedQueue
   });
 });
 
@@ -360,7 +338,7 @@ router.post('/notify', verifyToken, requireRole('DOCTOR', 'PRATICIEN', 'SECRETAI
     if (!resolvedPid && phone) {
       const digits = String(phone).replace(/\D/g, '').slice(-8);
       if (digits.length >= 8) {
-        const matchedUser = (db.data.users || []).find(u => String(u.phone || '').replace(/\D/g, '').slice(-8) === digits);
+        const matchedUser = (db.data.users || []).find((u) => String(u.phone || '').replace(/\D/g, '').slice(-8) === digits);
         if (matchedUser) resolvedPid = matchedUser.uuid || matchedUser.id || null;
       }
     }
@@ -387,42 +365,47 @@ router.post('/notify', verifyToken, requireRole('DOCTOR', 'PRATICIEN', 'SECRETAI
   }
 });
 
-// PATCH /api/queue/:uuid - Update queue item stage (Staff only)
+// PATCH /api/queue/:uuid - Update appointment status via legacy queue endpoint (operates directly on `appointments`)
 router.patch('/:uuid', verifyToken, requireRole('DOCTOR', 'PRATICIEN', 'SECRETAIRE', 'SECRETARY', 'ADMIN', 'SUPER_ADMIN'), (req, res) => {
   try {
     const { stage, rank, status } = req.body;
-    const queue = db.get('queue') || [];
-    const item = queue.find(q => q.uuid === req.params.uuid || q.id === req.params.uuid || q.appointmentId === req.params.uuid);
+    const targetId = req.params.uuid;
+    const apt = db.findOne('appointments', (a) => a.id === targetId || a.uuid === targetId);
 
-    if (!item) {
-      return res.status(404).json({ success: false, message: 'Entrée de file introuvable.' });
+    if (!apt) {
+      return res.status(404).json({ success: false, message: 'Rendez-vous introuvable.' });
     }
 
-    if (stage) item.stage = stage;
-    if (status) item.status = status;
-    if (stage === 'TERMINE' || status === 'COMPLETED') {
-      item.stage = 'TERMINE';
-      item.status = 'COMPLETED';
-      item.completedAt = new Date().toISOString();
-    }
-    if (rank !== undefined) item.rank = rank;
+    const nextStatus = normalizeAppointmentStatus(status || stage, apt.status);
+    const nowIso = new Date().toISOString();
+    const updates = {
+      status: nextStatus,
+      stage: statusToLegacyStage(nextStatus)
+    };
+    if (nextStatus === APPOINTMENT_STATUS.EN_ATTENTE && !apt.checkedInAt) updates.checkedInAt = nowIso;
+    if (nextStatus === APPOINTMENT_STATUS.EN_BUREAU) updates.calledAt = nowIso;
+    if (nextStatus === APPOINTMENT_STATUS.TERMINE) updates.completedAt = nowIso;
+    if (rank !== undefined) updates.queuePosition = Number(rank);
 
-    db.set('queue', queue);
+    db.update('appointments', (a) => a.id === apt.id, updates);
+    const updated = toQueueProjection(db.findOne('appointments', (a) => a.id === apt.id));
+    const refreshedQueue = getTodayCabinetQueue(updated.doctorId);
 
     const io = req.app.get('io');
     if (io) {
       const docDelays = db.data.doctorDelays || {};
-      const itemDocDelay = item.doctorId ? (docDelays[item.doctorId]?.minutes ?? 0) : (db.data?.delayMinutes || 0);
-      io.emit('queue:updated', { queue, delayMinutes: itemDocDelay, doctorId: item.doctorId });
-      if (stage === 'EN_CONSULTATION') {
-        io.emit('queue:called', { patient: item, doctorId: item.doctorId });
+      const itemDocDelay = updated.doctorId ? (docDelays[updated.doctorId]?.minutes ?? 0) : (db.data?.delayMinutes || 0);
+      io.emit('appointment:updated', { id: updated.id, updates });
+      io.emit('queue:updated', { queue: refreshedQueue, delayMinutes: itemDocDelay, doctorId: updated.doctorId });
+      if (nextStatus === APPOINTMENT_STATUS.EN_BUREAU) {
+        io.emit('queue:called', { patient: updated, doctorId: updated.doctorId });
       }
     }
 
     res.json({
       success: true,
-      message: 'Statut de file mis à jour.',
-      data: item
+      message: 'Statut mis à jour.',
+      data: updated
     });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });

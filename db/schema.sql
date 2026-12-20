@@ -79,25 +79,16 @@ CREATE TABLE IF NOT EXISTS appointments (
     type VARCHAR(32) DEFAULT 'PRESENTIEL',
     fee VARCHAR(64) DEFAULT '70 TND',
     ticket_number VARCHAR(64),
-    status VARCHAR(32) DEFAULT 'CONFIRMED',
+    queue_position INT NULL,
+    checked_in_at DATETIME(3) NULL,
+    called_at DATETIME(3) NULL,
+    completed_at DATETIME(3) NULL,
+    status VARCHAR(32) DEFAULT 'NOT_ON_CABINET',
     created_at DATETIME(3) DEFAULT CURRENT_TIMESTAMP(3),
     INDEX idx_appointments_patient (patient_id),
     INDEX idx_appointments_doctor (doctor_id),
-    INDEX idx_appointments_status (status)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-
-CREATE TABLE IF NOT EXISTS queue (
-    id VARCHAR(64) PRIMARY KEY,
-    doctor_id VARCHAR(64),
-    ticket_number VARCHAR(64),
-    patient_name VARCHAR(255),
-    status VARCHAR(32) DEFAULT 'WAITING',
-    position INT DEFAULT 1,
-    estimated_wait_minutes INT DEFAULT 15,
-    payload JSON,
-    created_at DATETIME(3) DEFAULT CURRENT_TIMESTAMP(3),
-    INDEX idx_queue_doctor (doctor_id),
-    INDEX idx_queue_status (status)
+    INDEX idx_appointments_status (status),
+    INDEX idx_appointments_doctor_date_status (doctor_id, date_iso, status)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS patient_health_records (
