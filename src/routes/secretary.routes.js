@@ -35,7 +35,10 @@ function normalizeIntercomRow(r) {
     secretaryNote: r.secretary_note ?? r.secretaryNote ?? '',
     completedBy: r.completed_by || r.completedBy || null,
     createdAt: r.created_at || r.createdAt || new Date().toISOString(),
-    completedAt: r.completed_at || r.completedAt || null
+    completedAt: r.completed_at || r.completedAt || null,
+    editedAt: r.edited_at || r.editedAt || null,
+    deletedAt: r.deleted_at || r.deletedAt || null,
+    isDeleted: Boolean(r.deleted_at || r.deletedAt || String(r.status || '').toUpperCase() === 'DELETED')
   };
 }
 
@@ -605,7 +608,86 @@ router.patch(
   }
 );
 
-// DELETE /api/secretary/intercom/:id - Delete a task or chat item
+// PATCH /api/secretary/intercom/:id - Edit own CHAT message (Messenger-style inline edit)
+router.patch(
+  '/intercom/:id',
+  verifyToken,
+  requireRole('DOCTOR', 'PRATICIEN', 'SECRETAIRE', 'SECRETARY', 'ADMIN', 'SUPER_ADMIN'),
+  async (req, res) => {
+    try {
+      const doctorId = resolveDoctorScope(req);
+      const id = req.params.id;
+      const userRole = String(req.user?.role || '').toUpperCase();
+      const callerSenderRole = (userRole === 'SECRETAIRE' || userRole === 'SECRETARY') ? 'SECRETAIRE' : 'DOCTOR';
+      const newMessage = String(req.body?.message || '').trim().slice(0, 1500);
+
+      if (!newMessage) {
+        return res.status(400).json({ success: false, message: 'Le message ne peut pas être vide.' });
+      }
+
+      const editedAt = new Date().toISOString();
+      let item = null;
+
+      if (mysqlDb.isMysqlConnected()) {
+        const found = await mysqlDb.query('SELECT * FROM cabinet_intercom WHERE id = ? LIMIT 1', [id]);
+        if (!found.rows || found.rows.length === 0) {
+          return res.status(404).json({ success: false, message: 'Message introuvable.' });
+        }
+        item = normalizeIntercomRow(found.rows[0]);
+        if (String(item.doctorId) !== String(doctorId)) {
+          return res.status(403).json({ success: false, message: 'Accès refusé à ce cabinet.' });
+        }
+        if (item.kind !== 'CHAT') {
+          return res.status(400).json({ success: false, message: 'Seuls les messages de chat peuvent être modifiés.' });
+        }
+        if (item.isDeleted) {
+          return res.status(400).json({ success: false, message: 'Impossible de modifier un message supprimé.' });
+        }
+        if (item.senderRole !== callerSenderRole) {
+          return res.status(403).json({ success: false, message: 'Vous ne pouvez modifier que vos propres messages.' });
+        }
+
+        item.message = newMessage;
+        item.editedAt = editedAt;
+
+        await mysqlDb.query(
+          'UPDATE cabinet_intercom SET message = ?, edited_at = ? WHERE id = ?',
+          [newMessage, mysqlDb.toMySqlDate(editedAt), id]
+        );
+      } else {
+        item = memoryIntercom.find((x) => x.id === id) || null;
+        if (!item) {
+          return res.status(404).json({ success: false, message: 'Message introuvable.' });
+        }
+        if (String(item.doctorId) !== String(doctorId)) {
+          return res.status(403).json({ success: false, message: 'Accès refusé à ce cabinet.' });
+        }
+        if (item.kind !== 'CHAT') {
+          return res.status(400).json({ success: false, message: 'Seuls les messages de chat peuvent être modifiés.' });
+        }
+        if (item.isDeleted) {
+          return res.status(400).json({ success: false, message: 'Impossible de modifier un message supprimé.' });
+        }
+        if (item.senderRole !== callerSenderRole) {
+          return res.status(403).json({ success: false, message: 'Vous ne pouvez modifier que vos propres messages.' });
+        }
+        item.message = newMessage;
+        item.editedAt = editedAt;
+      }
+
+      const io = req.app.get('io');
+      if (io) {
+        io.to(`doctor:${item.doctorId}`).emit('intercom:updated', item);
+      }
+
+      res.json({ success: true, data: item });
+    } catch (err) {
+      res.status(500).json({ success: false, message: 'Erreur modification message: ' + err.message });
+    }
+  }
+);
+
+// DELETE /api/secretary/intercom/:id - Soft-delete own CHAT message (italic placeholder) or hard-delete TASK
 router.delete(
   '/intercom/:id',
   verifyToken,
@@ -614,39 +696,79 @@ router.delete(
     try {
       const doctorId = resolveDoctorScope(req);
       const id = req.params.id;
+      const role = String(req.user?.role || '').toUpperCase();
+      const isAdmin = role === 'ADMIN' || role === 'SUPER_ADMIN';
+      const callerSenderRole = (role === 'SECRETAIRE' || role === 'SECRETARY') ? 'SECRETAIRE' : 'DOCTOR';
       let targetDocId = doctorId;
+      let softDeletedChat = null;
 
       if (mysqlDb.isMysqlConnected()) {
-        const found = await mysqlDb.query('SELECT doctor_id FROM cabinet_intercom WHERE id = ? LIMIT 1', [id]);
+        const found = await mysqlDb.query('SELECT * FROM cabinet_intercom WHERE id = ? LIMIT 1', [id]);
         if (!found.rows || found.rows.length === 0) {
           return res.status(404).json({ success: false, message: 'Élément introuvable.' });
         }
-        targetDocId = String(found.rows[0].doctor_id);
-        const role = String(req.user?.role || '').toUpperCase();
-        const isAdmin = role === 'ADMIN' || role === 'SUPER_ADMIN';
+        const existing = normalizeIntercomRow(found.rows[0]);
+        targetDocId = String(existing.doctorId);
         if (!isAdmin && targetDocId !== String(doctorId)) {
           return res.status(403).json({ success: false, message: 'Accès refusé à ce cabinet.' });
         }
-        await mysqlDb.query('DELETE FROM cabinet_intercom WHERE id = ?', [id]);
+
+        if (existing.kind === 'CHAT') {
+          if (existing.senderRole !== callerSenderRole) {
+            return res.status(403).json({ success: false, message: 'Vous ne pouvez supprimer que vos propres messages.' });
+          }
+          const deletedAt = new Date().toISOString();
+          await mysqlDb.query(
+            `UPDATE cabinet_intercom SET status = 'DELETED', message = '', deleted_at = ? WHERE id = ?`,
+            [mysqlDb.toMySqlDate(deletedAt), id]
+          );
+          softDeletedChat = {
+            ...existing,
+            status: 'DELETED',
+            message: '',
+            deletedAt,
+            isDeleted: true
+          };
+        } else {
+          await mysqlDb.query('DELETE FROM cabinet_intercom WHERE id = ?', [id]);
+        }
       } else {
         const idx = memoryIntercom.findIndex((x) => x.id === id);
         if (idx < 0) {
           return res.status(404).json({ success: false, message: 'Élément introuvable.' });
         }
-        targetDocId = String(memoryIntercom[idx].doctorId);
-        const role = String(req.user?.role || '').toUpperCase();
-        const isAdmin = role === 'ADMIN' || role === 'SUPER_ADMIN';
+        const existing = memoryIntercom[idx];
+        targetDocId = String(existing.doctorId);
         if (!isAdmin && targetDocId !== String(doctorId)) {
           return res.status(403).json({ success: false, message: 'Accès refusé à ce cabinet.' });
         }
-        memoryIntercom.splice(idx, 1);
+        if (existing.kind === 'CHAT') {
+          if (existing.senderRole !== callerSenderRole) {
+            return res.status(403).json({ success: false, message: 'Vous ne pouvez supprimer que vos propres messages.' });
+          }
+          const deletedAt = new Date().toISOString();
+          existing.status = 'DELETED';
+          existing.message = '';
+          existing.deletedAt = deletedAt;
+          existing.isDeleted = true;
+          softDeletedChat = existing;
+        } else {
+          memoryIntercom.splice(idx, 1);
+        }
       }
 
       const io = req.app.get('io');
       if (io && targetDocId) {
-        io.to(`doctor:${targetDocId}`).emit('intercom:deleted', { id, doctorId: targetDocId });
+        if (softDeletedChat) {
+          io.to(`doctor:${targetDocId}`).emit('intercom:updated', softDeletedChat);
+        } else {
+          io.to(`doctor:${targetDocId}`).emit('intercom:deleted', { id, doctorId: targetDocId });
+        }
       }
 
+      if (softDeletedChat) {
+        return res.json({ success: true, message: 'Message supprimé.', data: softDeletedChat });
+      }
       res.json({ success: true, message: 'Élément supprimé.' });
     } catch (err) {
       res.status(500).json({ success: false, message: err.message });

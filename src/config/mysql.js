@@ -251,10 +251,26 @@ async function initSchema() {
         completed_by VARCHAR(150) NULL,
         created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
         completed_at DATETIME NULL,
+        edited_at DATETIME NULL,
+        deleted_at DATETIME NULL,
         INDEX idx_intercom_doctor_created (doctor_id, created_at),
         INDEX idx_intercom_doctor_status (doctor_id, kind, status)
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
     `);
+
+    const intercomMigrations = [
+      'ALTER TABLE cabinet_intercom ADD COLUMN edited_at DATETIME NULL',
+      'ALTER TABLE cabinet_intercom ADD COLUMN deleted_at DATETIME NULL'
+    ];
+    for (const stmt of intercomMigrations) {
+      try {
+        await conn.query(stmt);
+      } catch (e) {
+        if (!e || (e.code !== 'ER_DUP_FIELDNAME' && e.errno !== 1060)) {
+          console.warn('[MySQL] cabinet_intercom migration note:', e.message);
+        }
+      }
+    }
   } finally {
     await conn.end();
   }
