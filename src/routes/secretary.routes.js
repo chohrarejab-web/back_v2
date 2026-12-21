@@ -839,8 +839,8 @@ router.post(
         const r = String(u.role || '').toUpperCase();
         return (r === 'SECRETAIRE' || r === 'SECRETARY') && String(u.doctorId || u.doctor_id) === String(doctorId);
       }).length;
-      if (existingCount >= 3) {
-        return res.status(400).json({ success: false, message: 'Limite atteinte : vous pouvez créer jusqu\'à 3 comptes secrétariat par cabinet.' });
+      if (existingCount >= 5) {
+        return res.status(400).json({ success: false, message: 'Limite atteinte : vous pouvez créer jusqu\'à 5 comptes secrétariat par cabinet.' });
       }
 
       const passwordHash = await bcrypt.hash(password, 10);
