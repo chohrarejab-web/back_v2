@@ -193,17 +193,38 @@ router.get('/', verifyToken, (req, res) => {
       list = list.filter(n => !n.read);
     }
 
-    // Specific doctor actor filtering: Never leak notifications belonging to other doctors!
-    if (space === 'doctor' || doctorId || doctorName) {
+    // Specific doctor actor filtering: Never leak notifications belonging to other doctors or pre-signup legacy items!
+    if (space === 'doctor' || space === 'secretaire' || doctorId || doctorName) {
       const activeDocId = doctorId || null;
       const activeDocName = (doctorName || '').toLowerCase().replace(/^(dr\.?|docteur)\s*/i, '').trim();
 
+      // Determine account creation / clear cutoff so brand-new doctors start clean
+      const staffUser = (db.data.users || []).find(u => u.uuid === callerUid || u.id === callerUid || (activeDocId && u.doctorId === activeDocId));
+      const docRecord = activeDocId ? (db.data.doctors || []).find(d => String(d.id) === String(activeDocId)) : null;
+      const clearedAtMs = staffUser?.notifsClearedAt ? new Date(staffUser.notifsClearedAt).getTime() : 0;
+      const createdAtRaw = staffUser?.createdAt || staffUser?.created_at || docRecord?.createdAt || docRecord?.created_at || null;
+      const accountCreatedMs = createdAtRaw ? (new Date(createdAtRaw).getTime() - 60000) : 0; // 60s grace window for signup welcome notifs
+      const cutoffMs = Math.max(clearedAtMs, accountCreatedMs);
+
       if (activeDocId || activeDocName) {
         list = list.filter(n => {
-          // If notification explicitly has another doctor's ID, reject immediately
-          if (n.doctorId && activeDocId && n.doctorId !== activeDocId) {
+          const nTimeMs = n.timeMs || (n.createdAt ? new Date(n.createdAt).getTime() : 0);
+
+          // Drop notifications created before this doctor's account existed (or before they cleared history)
+          if (cutoffMs > 0 && nTimeMs > 0 && nTimeMs < cutoffMs) {
             return false;
           }
+
+          // Reject orphaned legacy test notifications
+          if (n.title && /test notification/i.test(n.title)) {
+            return false;
+          }
+
+          // If notification explicitly has another doctor's ID, reject immediately
+          if (n.doctorId && activeDocId && String(n.doctorId) !== String(activeDocId)) {
+            return false;
+          }
+
           // If notification explicitly has another doctor's name, reject immediately
           if (n.doctorName && activeDocName) {
             const nDoc = n.doctorName.toLowerCase().replace(/^(dr\.?|docteur)\s*/i, '').trim();
@@ -211,39 +232,33 @@ router.get('/', verifyToken, (req, res) => {
               return false;
             }
           }
-          // In doctor space, doctor-specific items (patient RDV, avis, queue, liaison) MUST belong to this doctor
-          const isDoctorSpecificCategory = n.category === 'patient' || n.category === 'rdv' || n.category === 'avis' || n.category === 'queue' || n.category === 'liaison';
-          const hasRdvTitle = n.title && (n.title.includes('Rendez-vous') || n.title.includes('RDV') || n.title.includes('Avis') || n.title.includes('Salle d\'Attente'));
-          if ((isDoctorSpecificCategory || hasRdvTitle) && n.space === 'doctor') {
-            if (n.doctorId && activeDocId && n.doctorId !== activeDocId) {
-              return false;
-            }
-            if (!n.doctorId && !n.doctorName && activeDocId && activeDocId !== 'doc-1') {
+
+          // In doctor/secretaire space, any doctor-scoped notification MUST explicitly belong to this doctor
+          if (n.space === 'doctor' || n.space === 'secretaire') {
+            if (!n.doctorId && !n.doctorName) {
               return false;
             }
           }
+
           // Exclude welcome/activation messages intended for other doctors
           if (n.title === 'Compte Praticien Activé' || (n.message && n.message.includes('Bienvenue Dr.'))) {
             const msg = (n.message || '').toLowerCase();
             if (activeDocName && !msg.includes(activeDocName)) {
               return false;
             }
-            if (activeDocId && n.doctorId && n.doctorId !== activeDocId) {
+            if (activeDocId && n.doctorId && String(n.doctorId) !== String(activeDocId)) {
               return false;
             }
           }
+
           return true;
         });
       } else {
         // If doctor identity is unspecified, do not leak private doctor activations or doctor-specific RDVs
         list = list.filter(n => {
           if (n.doctorId) return false;
-          if (n.category === 'patient' || n.category === 'rdv' || n.category === 'avis' || (n.title && (n.title.includes('Rendez-vous') || n.title.includes('RDV')))) {
-            return false;
-          }
-          if (n.title === 'Compte Praticien Activé' || (n.message && n.message.includes('Bienvenue Dr.'))) {
-            return false;
-          }
+          if (n.space === 'doctor' || n.space === 'secretaire') return false;
+          if (n.title && /test notification/i.test(n.title)) return false;
           return true;
         });
       }

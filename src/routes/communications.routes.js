@@ -9,87 +9,32 @@ const router = express.Router();
 // Strict Auth Gate: All SMS/WhatsApp communication routes require authenticated medical/admin staff
 router.use(verifyToken, requireRole('DOCTOR', 'PRATICIEN', 'SECRETAIRE', 'SECRETARY', 'ADMIN', 'SUPER_ADMIN'));
 
-// Helper to seed initial communication records if empty
-function ensureInitialCommunications(doctorId = 'doc-1') {
-  if (!db.data.communications) {
+// Ensure communications collection exists (never seed fake demo logs into new doctor accounts)
+function ensureInitialCommunications() {
+  if (!Array.isArray(db.data.communications)) {
     db.data.communications = [];
-  }
-
-  if (db.data.communications.length === 0) {
-    const now = Date.now();
-    db.data.communications = [
-      {
-        id: 'comm-init-1',
-        channel: 'whatsapp',
-        direction: 'OUTBOUND',
-        senderType: 'DOCTOR',
-        doctorId: doctorId || 'doc-1',
-        doctorName: 'Dr. Selim Ben Ali',
-        recipientName: 'Fatma Ben Abdallah',
-        recipientPhone: '+216 98 123 456',
-        message: 'Bonjour Fatma, votre rendez-vous de Cardiologie est confirmé pour aujourd\'hui à 10:30. Cabinet: Ennasr 2, Tunis.',
-        template: 'confirm_gps',
-        lang: 'fr',
-        status: 'DELIVRE',
-        carrier: 'WhatsApp Cloud API',
-        networkLatencyMs: 142,
-        sentAt: new Date(now - 3600000).toISOString(),
-        deliveredAt: new Date(now - 3598000).toISOString(),
-        readAt: new Date(now - 3500000).toISOString()
-      },
-      {
-        id: 'comm-init-2',
-        channel: 'sms',
-        direction: 'OUTBOUND',
-        senderType: 'DOCTOR',
-        doctorId: doctorId || 'doc-1',
-        doctorName: 'Dr. Selim Ben Ali',
-        recipientName: 'Sami Mansour',
-        recipientPhone: '+216 22 456 789',
-        message: 'Rappel SahaTN: Consultation prévue demain à 11:00 avec Dr. Selim Ben Ali. Merci d\'arriver 10 min avant.',
-        template: 'rappel_demain',
-        lang: 'fr',
-        status: 'DELIVRE',
-        carrier: 'Tunisie Telecom / SMS Gateway',
-        networkLatencyMs: 198,
-        sentAt: new Date(now - 7200000).toISOString(),
-        deliveredAt: new Date(now - 7195000).toISOString(),
-        readAt: null
-      },
-      {
-        id: 'comm-init-3',
-        channel: 'whatsapp',
-        direction: 'INBOUND',
-        senderType: 'PATIENT',
-        doctorId: doctorId || 'doc-1',
-        doctorName: 'Dr. Selim Ben Ali',
-        recipientName: 'Fatma Ben Abdallah',
-        recipientPhone: '+216 98 123 456',
-        message: 'Merci Docteur, je suis en route et serai là à l\'heure exacte.',
-        template: 'patient_reply',
-        lang: 'fr',
-        status: 'RECU',
-        carrier: 'WhatsApp Cloud API',
-        networkLatencyMs: 110,
-        sentAt: new Date(now - 3400000).toISOString(),
-        deliveredAt: new Date(now - 3400000).toISOString(),
-        readAt: new Date(now - 3300000).toISOString()
-      }
-    ];
-    db.save();
   }
 }
 
-// GET /api/communications - List real-time communication logs
+// GET /api/communications - List real-time communication logs (strictly isolated per doctorId)
 router.get('/', (req, res) => {
   try {
-    const { doctorId, patientId, channel, limit = 50 } = req.query;
-    ensureInitialCommunications(doctorId);
+    const { patientId, channel, limit = 50 } = req.query;
+    const role = (req.user?.role || '').toUpperCase();
+    const isAdmin = role === 'ADMIN' || role === 'SUPER_ADMIN';
+    const effectiveDoctorId = isAdmin ? (req.query.doctorId || null) : (req.user?.doctorId || null);
+
+    ensureInitialCommunications();
 
     let list = db.data.communications || [];
 
-    if (doctorId) {
-      list = list.filter(c => !c.doctorId || c.doctorId === doctorId || c.doctorId === 'doc-1');
+    if (!isAdmin) {
+      if (!effectiveDoctorId) {
+        return res.json({ success: true, count: 0, data: [] });
+      }
+      list = list.filter(c => c.doctorId && String(c.doctorId) === String(effectiveDoctorId));
+    } else if (effectiveDoctorId) {
+      list = list.filter(c => c.doctorId && String(c.doctorId) === String(effectiveDoctorId));
     }
 
     if (patientId) {
@@ -114,42 +59,29 @@ router.get('/', (req, res) => {
   }
 });
 
-// GET /api/communications/patients - Fetch real patient directory for doctor
+// GET /api/communications/patients - Fetch real patient directory strictly for this doctor
 router.get('/patients', (req, res) => {
   try {
-    const { doctorId = 'doc-1' } = req.query;
+    const role = (req.user?.role || '').toUpperCase();
+    const isAdmin = role === 'ADMIN' || role === 'SUPER_ADMIN';
+    const doctorId = isAdmin ? (req.query.doctorId || null) : (req.user?.doctorId || null);
+    if (!isAdmin && !doctorId) {
+      return res.json({ success: true, data: [] });
+    }
+
     const appointments = db.get('appointments') || [];
     const queue = appointments.filter(a => a.status === 'EN_ATTENTE' || a.status === 'EN_BUREAU');
     const users = db.get('users') || [];
 
     const patientMap = new Map();
 
-    // 1. Add preset standard contacts
-    patientMap.set('+21698123456', {
-      id: 'fatma',
-      name: 'Fatma Ben Abdallah',
-      phone: '+216 98 123 456',
-      source: 'Annuaire Cabinet'
-    });
-    patientMap.set('+21622456789', {
-      id: 'sami',
-      name: 'Sami Mansour',
-      phone: '+216 22 456 789',
-      source: 'Annuaire Cabinet'
-    });
-    patientMap.set('+21655789012', {
-      id: 'yassine',
-      name: 'Yassine Mansour',
-      phone: '+216 55 789 012',
-      source: 'Annuaire Cabinet'
-    });
-
-    // 2. Add patients from doctor's queue
-    queue.filter(q => !doctorId || q.doctorId === doctorId).forEach(q => {
+    // 1. Add real patients from this doctor's active queue
+    queue.filter(q => !doctorId || String(q.doctorId) === String(doctorId)).forEach(q => {
       const pName = q.patient || q.patientName;
-      const pPhone = q.phone || '+216 98 ' + Math.floor(100000 + Math.random() * 900000);
+      const pPhone = q.phone || '';
+      if (!pPhone) return;
       const clean = pPhone.replace(/[^0-9]/g, '');
-      if (pName && !patientMap.has(clean)) {
+      if (pName && clean && !patientMap.has(clean)) {
         patientMap.set(clean, {
           id: q.id || `q-${clean}`,
           name: pName,
@@ -160,8 +92,8 @@ router.get('/patients', (req, res) => {
       }
     });
 
-    // 3. Add patients from doctor's appointments
-    appointments.filter(a => !doctorId || a.doctorId === doctorId).forEach(a => {
+    // 2. Add patients from this doctor's appointments
+    appointments.filter(a => !doctorId || String(a.doctorId) === String(doctorId)).forEach(a => {
       const pName = a.patientName || a.name;
       const pPhone = a.patientPhone || a.phone;
       if (pName && pPhone) {
@@ -192,18 +124,21 @@ router.get('/patients', (req, res) => {
 // POST /api/communications/send - Send real-time SMS or WhatsApp message
 router.post('/send', (req, res) => {
   try {
+    const role = (req.user?.role || '').toUpperCase();
+    const isAdmin = role === 'ADMIN' || role === 'SUPER_ADMIN';
+    const effectiveDoctorId = isAdmin ? (req.body.doctorId || req.user?.doctorId || null) : (req.user?.doctorId || null);
     const {
       channel = 'whatsapp', // 'whatsapp' | 'sms'
       recipientPhone,
       recipientName,
       patientId,
-      doctorId = 'doc-1',
-      doctorName = 'Dr. Selim Ben Ali',
-      doctorSpecialty = 'Cardiologue',
+      doctorName = req.user?.name || 'Praticien',
+      doctorSpecialty = '',
       message,
       template = 'custom',
       lang = 'fr'
     } = req.body;
+    const doctorId = effectiveDoctorId;
 
     if (!recipientPhone) {
       return res.status(400).json({ success: false, message: 'Le numéro de téléphone du destinataire est requis.' });

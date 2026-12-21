@@ -635,7 +635,7 @@ router.post('/praticiens/approve', async (req, res) => {
     doctorName: reqItem.name,
     icon: '🎉',
     title: 'Compte Praticien Activé',
-    message: `Bienvenue ${reqItem.name} ! Votre dossier praticien a été validé sur SahaTN.`,
+    message: `Bienvenue ${reqItem.name} ! Votre dossier praticien a été validé sur Maw3idi.`,
     category: 'system',
     actionUrl: '../Doctors_pages/doctor-dashboard.html'
   });
