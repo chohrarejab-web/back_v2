@@ -274,7 +274,7 @@ function calculateAvailableSlots(schedule, appointmentsForDay = [], dateInput = 
   const blockedSet = new Set();
 
   appointmentsForDay.forEach(a => {
-    if (a.status === 'CANCELLED') return;
+    if (a.status === 'CANCELLED' || a.status === 'ANNULE') return;
     const aIso = a.dateIso || normalizeAppointmentDate(a.date);
     if (aIso === iso) {
       let aTime = (a.time || '').trim().replace('h', ':');
@@ -381,7 +381,7 @@ router.get('/', verifyToken, (req, res) => {
     return a;
   });
   if (hasDateChanges) {
-    db.set('appointments', list);
+    db.save();
   }
 
   if (doctorId) {
@@ -519,7 +519,7 @@ router.post('/', optionalToken, async (req, res) => {
           let aTime = (a.time || '').trim().replace('h', ':');
           if (/^\d:\d\d$/.test(aTime)) aTime = '0' + aTime;
           const isSameTime = (aTime === time || a.time === time);
-          return isSameDate && isSameTime && a.status !== 'CANCELLED';
+          return isSameDate && isSameTime && a.status !== 'CANCELLED' && a.status !== 'ANNULE';
         });
 
         if (conflict) {
@@ -630,7 +630,7 @@ router.post('/', optionalToken, async (req, res) => {
       return res.status(lockResult.earlyResponse.status).json(lockResult.earlyResponse.body);
     }
 
-    const { newAppointment } = lockResult;
+    const { newAppointment, queueEntry } = lockResult;
 
     // Broadcast WebSocket event if io is attached (including PII-free live slot update)
     const io = req.app.get('io');
