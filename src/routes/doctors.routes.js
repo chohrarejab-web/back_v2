@@ -210,6 +210,13 @@ function toPublicDoctorSummary(doc, origin) {
     ...rest
   } = doc;
 
+  // Normalize missing or legacy placeholder avatars to neutral Facebook-style silhouette
+  const isLegacyPlaceholder = typeof rest.avatar === 'string' && /doctor_selim|3ila_doctor|doctor-m\.png|doctor-f\.png/i.test(rest.avatar);
+  const isSelim = String(doc.id || '') === 'doc-1' || /selim\s+ben\s+ali/i.test(String(doc.name || ''));
+  if (!rest.avatar || (isLegacyPlaceholder && !isSelim)) {
+    rest.avatar = '/images/default-doctor-avatar.svg';
+  }
+
   // Offload inline base64 data-URI avatars to cached /api/doctors/:id/avatar endpoint
   if (typeof rest.avatar === 'string' && rest.avatar.startsWith('data:image/') && origin) {
     rest.avatar = `${origin}/api/doctors/${encodeURIComponent(doc.id)}/avatar`;
@@ -686,7 +693,7 @@ router.post('/referral-letters', verifyToken, requireRole('DOCTOR', 'PRATICIEN',
       recipientDoctorSpecialty: matchedDoc.specialtyFr || matchedDoc.specialty || matchedDoc.spec || 'Médecin Spécialiste',
       recipientDoctorCity: matchedDoc.city || 'Tunis',
       recipientDoctorDelegation: matchedDoc.delegation || '',
-      recipientDoctorAvatar: matchedDoc.avatar || '/images/doctor-m.png',
+      recipientDoctorAvatar: matchedDoc.avatar || '/images/default-doctor-avatar.svg',
       patientName: patientName.trim(),
       patientPhone: patientPhone.trim(),
       patientAge: patientAge.trim(),
@@ -1265,7 +1272,7 @@ router.post(['/finalize-account', '/finalize'], (req, res) => {
         specialty: specialty || specialtyFr || doctor.specialty,
         specialtyFr: specialtyFr || specialty || doctor.specialtyFr,
         specialtyAr: specialtyAr || doctor.specialtyAr || 'طبيب أخصائي',
-        avatar: avatar || doctor.avatar || '../../images/doctor_selim.jpg',
+        avatar: avatar || (doctor.avatar && !/doctor_selim|3ila_doctor/i.test(doctor.avatar) ? doctor.avatar : '/images/default-doctor-avatar.svg'),
         bio: bio !== undefined ? bio : doctor.bio,
         bioAr: bioAr !== undefined ? bioAr : doctor.bioAr,
         diplomas: Array.isArray(diplomas) ? diplomas : doctor.diplomas,
@@ -1310,7 +1317,7 @@ router.post(['/finalize-account', '/finalize'], (req, res) => {
         specialtyAr: specialtyAr || 'طبيب أخصائي',
         spec: specialty || reqItem?.spec || 'Médecine Générale',
         specialty: specialty || specialtyFr || reqItem?.spec || 'Médecine Générale',
-        avatar: avatar || '../../images/doctor_selim.jpg',
+        avatar: avatar || '/images/default-doctor-avatar.svg',
         bio: bio || '',
         bioAr: bioAr || '',
         diplomas: Array.isArray(diplomas) ? diplomas : [
@@ -1372,7 +1379,7 @@ router.post(['/finalize-account', '/finalize'], (req, res) => {
       doctorId: doctor.id,
       name: doctor.name,
       specialty: doctor.specialtyFr || doctor.specialty || 'Médecine Générale',
-      avatar: doctor.avatar || '/images/3ila_doctor.jpeg',
+      avatar: (doctor.avatar && !/doctor_selim|3ila_doctor/i.test(doctor.avatar)) ? doctor.avatar : '/images/default-doctor-avatar.svg',
       role: 'DOCTOR',
       phone: doctor.phone || user.phone,
       city: doctor.city || user.city,
@@ -1460,7 +1467,7 @@ router.post(['/finalize-account', '/finalize'], (req, res) => {
         doctorId: doctor.id,
         specialty: doctor.specialtyFr || doctor.specialty || 'Médecine Générale',
         phone: doctor.phone || user.phone,
-        avatar: doctor.avatar || user.avatar || '/images/3ila_doctor.jpeg',
+        avatar: (doctor.avatar && !/doctor_selim|3ila_doctor/i.test(doctor.avatar)) ? doctor.avatar : (user.avatar || '/images/default-doctor-avatar.svg'),
         address: doctor.address || user.address,
         city: doctor.city || user.city,
         fee: doctor.fee || `${resolvedFee} TND`

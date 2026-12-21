@@ -555,7 +555,7 @@ router.post('/praticiens/approve', async (req, res) => {
     rating: 5,
     reviewsCount: 1,
     reviewCount: 1,
-    avatar: reqItem.avatar || '../../images/doctor_selim.jpg',
+    avatar: reqItem.avatar || '/images/default-doctor-avatar.svg',
     cvFileName: reqItem.cvFileName || reqItem.cv_file_name || null,
     cvFileData: reqItem.cvFileData || reqItem.cv_file_data || null,
     slots: {
