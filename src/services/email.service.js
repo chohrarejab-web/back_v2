@@ -212,69 +212,92 @@ class EmailService {
   /**
    * Resolve active email transport strategy from environment variables
    */
-  static getTransporter() {
-    // Strategy 1: Resend HTTP API (Port 443 — works reliably on Railway/cloud where SMTP ports are blocked)
+  static getAvailableTransports() {
+    const list = [];
+
+    // Strategy 1: Resend HTTP API (Port 443 — works reliably on cloud hosts where SMTP ports are blocked)
     const resendKey = process.env.RESEND_API_KEY?.trim();
     if (resendKey) {
-      return {
+      list.push({
         provider: 'RESEND_API',
         label: 'Resend HTTP API',
         from: process.env.RESEND_FROM || 'Maw3idi <onboarding@resend.dev>',
         apiKey: resendKey
-      };
+      });
     }
 
-    // Strategy 2: Free Personal Gmail SMTP (App Password — local dev or SMTP-enabled hosts)
+    // Strategy 2: Free Personal Gmail SMTP (try SSL 465 first, then STARTTLS 587)
     const gmailUser = process.env.GMAIL_USER?.trim();
     const gmailPass = process.env.GMAIL_APP_PASSWORD?.replace(/\s+/g, '');
-
     if (gmailUser && gmailPass) {
-      return {
+      list.push({
         provider: 'GMAIL_SMTP',
-        label: 'Google Gmail SMTP (App Password)',
+        label: 'Google Gmail SMTP (465 SSL)',
         from: `"Maw3idi" <${gmailUser}>`,
         transporter: nodemailer.createTransport({
-          service: 'gmail',
-          auth: {
-            user: gmailUser,
-            pass: gmailPass
-          }
+          host: 'smtp.gmail.com',
+          port: 465,
+          secure: true,
+          connectionTimeout: 10000,
+          greetingTimeout: 10000,
+          socketTimeout: 15000,
+          auth: { user: gmailUser, pass: gmailPass }
         })
-      };
+      });
+      list.push({
+        provider: 'GMAIL_SMTP_587',
+        label: 'Google Gmail SMTP (587 STARTTLS)',
+        from: `"Maw3idi" <${gmailUser}>`,
+        transporter: nodemailer.createTransport({
+          host: 'smtp.gmail.com',
+          port: 587,
+          secure: false,
+          requireTLS: true,
+          connectionTimeout: 10000,
+          greetingTimeout: 10000,
+          socketTimeout: 15000,
+          auth: { user: gmailUser, pass: gmailPass }
+        })
+      });
     }
 
-    // Strategy 3: Generic SMTP (Brevo / Sendinblue, Mailtrap, MailerSend)
+    // Strategy 3: Generic SMTP (Hostinger SMTP, Brevo, Mailtrap, MailerSend)
     const smtpHost = process.env.SMTP_HOST?.trim();
     const smtpUser = process.env.SMTP_USER?.trim();
     const smtpPass = process.env.SMTP_PASS?.trim();
-
     if (smtpHost && smtpUser && smtpPass) {
-      const port = parseInt(process.env.SMTP_PORT) || 587;
+      const port = parseInt(process.env.SMTP_PORT, 10) || 587;
       const secure = port === 465;
       const from = process.env.SMTP_FROM || `"Maw3idi" <${smtpUser}>`;
-
-      return {
+      list.push({
         provider: 'CUSTOM_SMTP',
         label: `SMTP Relay (${smtpHost}:${port})`,
-        from: from,
+        from,
         transporter: nodemailer.createTransport({
           host: smtpHost,
-          port: port,
-          secure: secure,
-          auth: {
-            user: smtpUser,
-            pass: smtpPass
-          }
+          port,
+          secure,
+          connectionTimeout: 10000,
+          greetingTimeout: 10000,
+          socketTimeout: 15000,
+          auth: { user: smtpUser, pass: smtpPass }
         })
-      };
+      });
     }
 
-    // Strategy 4: Local Database Archive (Dev / Staging Safe Fallback)
-    return {
-      provider: 'SIMULATED_ARCHIVE',
-      label: 'Mode Archive & Simulation Locale (Bdd)',
-      from: '"Maw3idi" <contact@maw3edi.com>'
-    };
+    if (list.length === 0) {
+      list.push({
+        provider: 'SIMULATED_ARCHIVE',
+        label: 'Mode Archive & Simulation Locale (Bdd)',
+        from: '"Maw3idi" <contact@maw3edi.com>'
+      });
+    }
+
+    return list;
+  }
+
+  static getTransporter() {
+    return this.getAvailableTransports()[0];
   }
 
   /**
@@ -304,87 +327,95 @@ class EmailService {
    * Deliver email over active provider (SMTP or API), or archive if offline
    */
   static async deliverEmail({ to, subject, html, text, tags }) {
-    const transport = this.getTransporter();
+    const transports = this.getAvailableTransports();
+    let lastFailure = null;
 
-    if (transport.provider === 'GMAIL_SMTP' || transport.provider === 'CUSTOM_SMTP') {
-      try {
-        const info = await transport.transporter.sendMail({
-          from: transport.from,
-          to: to,
-          subject: subject,
-          html: html,
-          text: text || subject
-        });
-        return {
-          delivered: true,
-          provider: transport.provider,
-          messageId: info.messageId,
-          response: info.response
-        };
-      } catch (err) {
-        console.error(`[EmailService] SMTP error with ${transport.provider}:`, err.message);
-        return {
-          delivered: false,
-          provider: transport.provider,
-          error: err.message
-        };
-      }
-    }
-
-    if (transport.provider === 'RESEND_API') {
-      try {
-        const formattedTags = Array.isArray(tags) && tags.length > 0
-          ? tags
-              .map((t, idx) => {
-                if (t && typeof t === 'object' && t.name && t.value) return t;
-                if (typeof t === 'string' && t.trim()) {
-                  return {
-                    name: `tag_${idx + 1}`,
-                    value: t.trim().replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64)
-                  };
-                }
-                return null;
-              })
-              .filter(Boolean)
-          : [];
-        const res = await fetch('https://api.resend.com/emails', {
-          method: 'POST',
-          headers: {
-            'Authorization': `Bearer ${transport.apiKey}`,
-            'Content-Type': 'application/json'
-          },
-          body: JSON.stringify({
+    for (const transport of transports) {
+      if (transport.provider === 'GMAIL_SMTP' || transport.provider === 'GMAIL_SMTP_587' || transport.provider === 'CUSTOM_SMTP') {
+        try {
+          const info = await transport.transporter.sendMail({
             from: transport.from,
-            to: [to],
+            to: to,
             subject: subject,
             html: html,
-            ...(formattedTags.length > 0 ? { tags: formattedTags } : {})
-          })
-        });
-        const json = await res.json();
-        if (!res.ok) {
-          throw new Error(json.message || `Resend HTTP ${res.status}`);
+            text: text || subject
+          });
+          console.log(`[EmailService] ✅ Delivered to ${to} via ${transport.label} (id: ${info.messageId})`);
+          return {
+            delivered: true,
+            provider: transport.provider,
+            messageId: info.messageId,
+            response: info.response
+          };
+        } catch (err) {
+          console.error(`[EmailService] ❌ SMTP error with ${transport.label}:`, err.message);
+          lastFailure = {
+            delivered: false,
+            provider: transport.provider,
+            error: err.message
+          };
+          continue;
         }
-        return {
-          delivered: true,
-          provider: 'RESEND_API',
-          messageId: json.id
-        };
-      } catch (err) {
-        console.error('[EmailService] Resend API error:', err.message);
-        return {
-          delivered: false,
-          provider: 'RESEND_API',
-          error: err.message
-        };
+      }
+
+      if (transport.provider === 'RESEND_API') {
+        try {
+          const formattedTags = Array.isArray(tags) && tags.length > 0
+            ? tags
+                .map((t, idx) => {
+                  if (t && typeof t === 'object' && t.name && t.value) return t;
+                  if (typeof t === 'string' && t.trim()) {
+                    return {
+                      name: `tag_${idx + 1}`,
+                      value: t.trim().replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64)
+                    };
+                  }
+                  return null;
+                })
+                .filter(Boolean)
+            : [];
+          const res = await fetch('https://api.resend.com/emails', {
+            method: 'POST',
+            headers: {
+              'Authorization': `Bearer ${transport.apiKey}`,
+              'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({
+              from: transport.from,
+              to: [to],
+              subject: subject,
+              html: html,
+              ...(formattedTags.length > 0 ? { tags: formattedTags } : {})
+            })
+          });
+          const json = await res.json();
+          if (!res.ok) {
+            throw new Error(json.message || `Resend HTTP ${res.status}`);
+          }
+          console.log(`[EmailService] ✅ Delivered to ${to} via Resend API (id: ${json.id})`);
+          return {
+            delivered: true,
+            provider: 'RESEND_API',
+            messageId: json.id
+          };
+        } catch (err) {
+          console.error('[EmailService] ❌ Resend API error:', err.message);
+          lastFailure = {
+            delivered: false,
+            provider: 'RESEND_API',
+            error: err.message
+          };
+          continue;
+        }
       }
     }
 
-    // Simulated archive
-    return {
+    // Simulated archive or all configured providers failed
+    return lastFailure || {
       delivered: false,
       simulated: true,
       provider: 'SIMULATED_ARCHIVE',
+      error: 'Aucun fournisseur email configuré dans .env (GMAIL_USER/GMAIL_APP_PASSWORD, SMTP_HOST ou RESEND_API_KEY).',
       note: 'Stocké et inspectable en BDD (aucun identifiant SMTP configuré dans .env)'
     };
   }

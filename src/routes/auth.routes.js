@@ -255,7 +255,7 @@ router.post('/login', async (req, res) => {
       });
     }
 
-    let user = db.findOne('users', u => u.email.toLowerCase() === emailKey);
+    let user = db.findOne('users', u => String(u.email || '').trim().toLowerCase() === emailKey);
     if (!user) {
       recordAuditLog({
         action: 'AUTH_LOGIN',
@@ -773,7 +773,7 @@ router.post('/forgot-password', async (req, res) => {
     const emailKey = email.toLowerCase().trim();
     const clientIp = req.headers['cf-connecting-ip'] || req.socket?.remoteAddress || '127.0.0.1';
 
-    let user = db.findOne('users', u => u.email.toLowerCase() === emailKey);
+    let user = db.findOne('users', u => String(u.email || '').trim().toLowerCase() === emailKey);
     if (!user) {
       // Do not auto-provision accounts or leak user existence
       recordAuditLog({
@@ -822,31 +822,45 @@ router.post('/forgot-password', async (req, res) => {
       details: `Password reset OTP generated for ${user.email} (${user.role})`
     });
 
-    // 📧 Dispatch Email asynchronously so SMTP latency/timeouts never block Step 1 -> Step 2 transition
+    // 📧 Dispatch Email and await real delivery result (with 15s safety timeout)
     const hostUrl = `${req.protocol}://${req.get('host')}`;
-    Promise.resolve()
-      .then(() =>
+    let mailDelivery = { delivered: false, provider: 'UNKNOWN', error: null };
+    try {
+      const mailResult = await Promise.race([
         EmailService.sendPasswordResetOtpEmail({
           email: user.email,
-          name: user.name || 'Utilisateur SahaTN',
+          name: user.name || 'Utilisateur Maw3idi',
           otpCode,
           resetToken,
           hostUrl
-        })
-      )
-      .catch((mailErr) => {
-        console.error('[AUTH] Failed to send real reset email:', mailErr.message);
+        }),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('Délai dépassé lors de l’envoi de l’email (15s)')), 15000))
+      ]);
+      mailDelivery = mailResult?.delivery || mailDelivery;
+    } catch (mailErr) {
+      console.error('[AUTH] Failed to send real reset email:', mailErr.message);
+      mailDelivery = { delivered: false, provider: 'ERROR', error: mailErr.message };
+    }
+
+    if (!mailDelivery.delivered && !devOtpPreviewAllowed()) {
+      return res.status(503).json({
+        success: false,
+        delivered: false,
+        provider: mailDelivery.provider,
+        message: `Impossible d'envoyer l'email de vérification à ${user.email} (${mailDelivery.error || mailDelivery.provider}). Vérifiez la configuration email du serveur ou réessayez.`,
+        messageAr: `تعذر إرسال رمز التحقق إلى ${user.email} حالياً. يرجى المحاولة لاحقاً أو التواصل مع الدعم.`
       });
+    }
 
     return res.json({
       success: true,
-      message: `Un code de réinitialisation sécurisé à 6 chiffres est en cours d'envoi à ${user.email}. Veuillez consulter votre boîte de réception.`,
+      message: `Un code de réinitialisation sécurisé à 6 chiffres a été envoyé à ${user.email}. Veuillez consulter votre boîte de réception (et vos spams).`,
       resetToken,
       ...(devOtpPreviewAllowed() ? { previewCode: otpCode } : {}),
       email: user.email,
       userExists: true,
-      delivered: true,
-      provider: 'ASYNC_MAIL'
+      delivered: Boolean(mailDelivery.delivered),
+      provider: mailDelivery.provider
     });
   } catch (err) {
     res.status(500).json({ success: false, message: 'Erreur lors de la demande de réinitialisation: ' + err.message });
