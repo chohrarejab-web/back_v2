@@ -171,7 +171,11 @@ async function initSchema() {
       { table: 'appointments', column: 'queue_position', def: 'INT NULL' },
       { table: 'appointments', column: 'checked_in_at', def: 'DATETIME(3) NULL' },
       { table: 'appointments', column: 'called_at', def: 'DATETIME(3) NULL' },
-      { table: 'appointments', column: 'completed_at', def: 'DATETIME(3) NULL' }
+      { table: 'appointments', column: 'completed_at', def: 'DATETIME(3) NULL' },
+      { table: 'appointments', column: 'payment_status', def: 'VARCHAR(20) NULL' },
+      { table: 'appointments', column: 'amount_paid', def: 'DECIMAL(10,2) NOT NULL DEFAULT 0' },
+      { table: 'appointments', column: 'remaining_amount', def: 'DECIMAL(10,2) NOT NULL DEFAULT 0' },
+      { table: 'appointments', column: 'payment_due_date', def: 'DATE NULL' }
     ];
     for (const mig of stampMigrations) {
       const [cols] = await conn.query(
@@ -228,6 +232,42 @@ async function initSchema() {
         collected_at DATETIME NULL,
         INDEX idx_checkout_doctor_status (doctor_id, status),
         INDEX idx_checkout_created (created_at)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+    `);
+
+    const checkoutMigrations = [
+      'ALTER TABLE checkout_handoffs ADD COLUMN amount_paid DECIMAL(10,2) NOT NULL DEFAULT 0',
+      'ALTER TABLE checkout_handoffs ADD COLUMN remaining_amount DECIMAL(10,2) NOT NULL DEFAULT 0',
+      'ALTER TABLE checkout_handoffs ADD COLUMN payment_due_date DATE NULL'
+    ];
+    for (const stmt of checkoutMigrations) {
+      try {
+        await conn.query(stmt);
+      } catch (e) {
+        if (!e || (e.code !== 'ER_DUP_FIELDNAME' && e.errno !== 1060)) {
+          console.warn('[MySQL] checkout_handoffs migration note:', e.message);
+        }
+      }
+    }
+
+    // Ensure appointment_payments table exists for Partial Payments (Acompte & Solde / Installments)
+    await conn.query(`
+      CREATE TABLE IF NOT EXISTS appointment_payments (
+        id VARCHAR(80) PRIMARY KEY,
+        appointment_id VARCHAR(120) NOT NULL,
+        doctor_id VARCHAR(80) NOT NULL,
+        patient_id VARCHAR(120) NULL,
+        patient_name VARCHAR(200) NULL,
+        amount DECIMAL(10,2) NOT NULL DEFAULT 0,
+        payment_mode VARCHAR(50) NOT NULL DEFAULT 'Espèces',
+        received_by_id VARCHAR(120) NULL,
+        received_by_name VARCHAR(150) NOT NULL DEFAULT 'Secrétariat',
+        received_by_role VARCHAR(30) NOT NULL DEFAULT 'SECRETARY',
+        note TEXT NULL,
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        INDEX idx_apt_pay_appointment (appointment_id),
+        INDEX idx_apt_pay_doctor_created (doctor_id, created_at),
+        INDEX idx_apt_pay_collector (doctor_id, received_by_name)
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
     `);
 

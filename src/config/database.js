@@ -85,7 +85,8 @@ function getSeedData() {
     reviews: [],
     praticienRequests: [],
     auditLogs: [],
-    notifications: []
+    notifications: [],
+    appointmentPayments: []
   };
 }
 
@@ -168,11 +169,48 @@ class Database {
         }));
       }
 
+      let paymentsByApt = {};
+      try {
+        const payRes = await mysqlDb.query('SELECT * FROM appointment_payments ORDER BY created_at ASC;');
+        if (payRes.rows) {
+          this.data.appointmentPayments = payRes.rows.map(p => ({
+            id: p.id,
+            appointmentId: p.appointment_id,
+            doctorId: p.doctor_id,
+            patientId: p.patient_id,
+            patientName: p.patient_name,
+            amount: Number(p.amount) || 0,
+            paymentMode: p.payment_mode || 'Espèces',
+            receivedById: p.received_by_id,
+            receivedByName: p.received_by_name || 'Secrétariat',
+            receivedByRole: p.received_by_role || 'SECRETARY',
+            note: p.note || '',
+            createdAt: toIso(p.created_at)
+          }));
+          this.data.appointmentPayments.forEach(p => {
+            const key = String(p.appointmentId);
+            if (!paymentsByApt[key]) paymentsByApt[key] = [];
+            paymentsByApt[key].push(p);
+          });
+        }
+      } catch (e) { /* table may not exist yet */ }
+
       const aRes = await mysqlDb.query('SELECT * FROM appointments;');
       if (aRes.rows && aRes.rows.length) {
         this.data.appointments = aRes.rows.map(a => {
           const billing = parseJsonSafe(a.billing_details || a.billingDetails, null);
           const canonicalStatus = normalizeAppointmentStatus(a.status);
+          const aptPayments = paymentsByApt[String(a.id)] || (Array.isArray(billing?.paymentHistory) ? billing.paymentHistory : []);
+          const resolvedTotal = billing?.total !== undefined ? Number(billing.total) : (parseFloat(String(a.fee || '0').replace(/[^0-9.]/g, '')) || 0);
+          const colPaid = a.amount_paid !== undefined && a.amount_paid !== null ? Number(a.amount_paid) : null;
+          const colRem = a.remaining_amount !== undefined && a.remaining_amount !== null ? Number(a.remaining_amount) : null;
+          const resolvedStatus = a.payment_status || billing?.paymentStatus || null;
+          const resolvedPaid = colPaid !== null && (colPaid > 0 || resolvedStatus === 'PARTIAL' || resolvedStatus === 'UNPAID')
+            ? colPaid
+            : (billing?.amountPaid !== undefined ? Number(billing.amountPaid) : (resolvedStatus === 'PAID' ? resolvedTotal : 0));
+          const resolvedRem = colRem !== null && (colRem > 0 || resolvedStatus === 'PARTIAL' || resolvedStatus === 'PAID')
+            ? colRem
+            : (billing?.remainingAmount !== undefined ? Number(billing.remainingAmount) : Math.max(0, Math.round((resolvedTotal - resolvedPaid) * 100) / 100));
           return {
             ...a,
             ...(billing && typeof billing === 'object' ? {
@@ -190,9 +228,15 @@ class Database {
               paid: billing.paid,
               validatedBy: billing.validatedBy,
               validatedRole: billing.validatedRole,
+              collectedBy: billing.collectedBy || billing.validatedBy,
               completedAt: billing.completedAt,
               notes: billing.notes || a.notes
             } : {}),
+            ...(resolvedStatus ? { paymentStatus: resolvedStatus } : {}),
+            amountPaid: resolvedPaid,
+            remainingAmount: resolvedRem,
+            paymentDueDate: a.payment_due_date ? (a.payment_due_date instanceof Date ? a.payment_due_date.toISOString().split('T')[0] : String(a.payment_due_date).slice(0, 10)) : (billing?.paymentDueDate || null),
+            paymentHistory: aptPayments,
             billingDetails: billing,
             patientId: a.patient_id,
             patientName: a.patient_name,
@@ -585,19 +629,49 @@ class Database {
       } else if (collection === 'appointments') {
         if (action === 'insert' || action === 'update') {
           const canonicalStatus = normalizeAppointmentStatus(item.status || item.stage);
+          const billingPayload = item.billingDetails && typeof item.billingDetails === 'object'
+            ? item.billingDetails
+            : {
+                baseFee: item.baseFee,
+                total: item.total,
+                partPatient: item.partPatient,
+                partCnam: item.partCnam,
+                mode: item.mode,
+                cnam: item.cnam,
+                acte: item.acte,
+                extraActs: item.extraActs,
+                isFreeControl: item.isFreeControl,
+                paymentStatus: item.paymentStatus,
+                amountPaid: item.amountPaid,
+                remainingAmount: item.remainingAmount,
+                paymentDueDate: item.paymentDueDate,
+                paymentHistory: item.paymentHistory,
+                statut: item.statut,
+                paid: item.paid,
+                collectedBy: item.collectedBy,
+                validatedBy: item.validatedBy,
+                completedAt: item.completedAt,
+                notes: item.notes
+              };
           await mysqlDb.query(
-            `INSERT INTO appointments (id, patient_id, patient_name, patient_phone, doctor_id, doctor_name, specialty, date, date_iso, time, type, fee, ticket_number, queue_position, checked_in_at, called_at, completed_at, status, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            `INSERT INTO appointments (id, patient_id, patient_name, patient_phone, doctor_id, doctor_name, specialty, date, date_iso, time, type, fee, ticket_number, queue_position, checked_in_at, called_at, completed_at, status, payment_status, amount_paid, remaining_amount, payment_due_date, billing_details, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON DUPLICATE KEY UPDATE
                status = VALUES(status),
                time = VALUES(time),
                date = VALUES(date),
                date_iso = VALUES(date_iso),
+               fee = COALESCE(VALUES(fee), fee),
                ticket_number = COALESCE(VALUES(ticket_number), ticket_number),
                queue_position = COALESCE(VALUES(queue_position), queue_position),
                checked_in_at = COALESCE(VALUES(checked_in_at), checked_in_at),
                called_at = COALESCE(VALUES(called_at), called_at),
-               completed_at = COALESCE(VALUES(completed_at), completed_at);`,
+               completed_at = COALESCE(VALUES(completed_at), completed_at),
+               payment_status = COALESCE(VALUES(payment_status), payment_status),
+               amount_paid = VALUES(amount_paid),
+               remaining_amount = VALUES(remaining_amount),
+               payment_due_date = VALUES(payment_due_date),
+               billing_details = COALESCE(VALUES(billing_details), billing_details);`,
             [
               item.id,
               item.patientId || null,
@@ -617,11 +691,43 @@ class Database {
               toMySqlDate(item.calledAt || item.called_at) || null,
               toMySqlDate(item.completedAt || item.completed_at) || null,
               canonicalStatus,
+              item.paymentStatus || null,
+              Number(item.amountPaid) || 0,
+              Number(item.remainingAmount) || 0,
+              item.paymentDueDate || null,
+              JSON.stringify(billingPayload),
               toMySqlDate(item.createdAt) || new Date()
             ]
           );
         } else if (action === 'remove') {
           await mysqlDb.query(`DELETE FROM appointments WHERE id = ?;`, [item.id]);
+        }
+      } else if (collection === 'appointmentPayments') {
+        if (action === 'insert' || action === 'update') {
+          await mysqlDb.query(
+            `INSERT INTO appointment_payments (id, appointment_id, doctor_id, patient_id, patient_name, amount, payment_mode, received_by_id, received_by_name, received_by_role, note, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON DUPLICATE KEY UPDATE
+               amount = VALUES(amount),
+               payment_mode = VALUES(payment_mode),
+               note = VALUES(note);`,
+            [
+              item.id,
+              item.appointmentId,
+              item.doctorId,
+              item.patientId || null,
+              item.patientName || null,
+              Number(item.amount) || 0,
+              item.paymentMode || 'Espèces',
+              item.receivedById || null,
+              item.receivedByName || 'Secrétariat',
+              item.receivedByRole || 'SECRETARY',
+              item.note || null,
+              toMySqlDate(item.createdAt) || new Date()
+            ]
+          );
+        } else if (action === 'remove') {
+          await mysqlDb.query(`DELETE FROM appointment_payments WHERE id = ?;`, [item.id]);
         }
       } else if (collection === 'praticienRequests') {
         if (action === 'insert' || action === 'update') {

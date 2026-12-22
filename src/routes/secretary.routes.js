@@ -67,6 +67,9 @@ function normalizeCheckoutRow(r) {
     noteForSecretary: r.note_for_secretary ?? r.noteForSecretary ?? '',
     status: String(r.status || 'PENDING').toUpperCase(),
     paymentMode: r.payment_mode || r.paymentMode || null,
+    amountPaid: r.amount_paid !== undefined && r.amount_paid !== null ? Number(r.amount_paid) : Number(r.amountPaid ?? 0),
+    remainingAmount: r.remaining_amount !== undefined && r.remaining_amount !== null ? Number(r.remaining_amount) : Number(r.remainingAmount ?? 0),
+    paymentDueDate: r.payment_due_date ? (r.payment_due_date instanceof Date ? r.payment_due_date.toISOString().split('T')[0] : String(r.payment_due_date).slice(0, 10)) : (r.paymentDueDate || null),
     createdBy: r.created_by || r.createdBy || '',
     collectedBy: r.collected_by || r.collectedBy || null,
     createdAt: r.created_at || r.createdAt || new Date().toISOString(),
@@ -275,6 +278,11 @@ router.patch(
         .filter((a) => a.label.length > 0);
       const secActsSum = cleanSecActs.reduce((sum, a) => sum + a.price, 0);
 
+      const rawAmountPaid = req.body?.amountPaid;
+      const paymentDueDate = req.body?.paymentDueDate || req.body?.dueDate || null;
+      const paymentNote = String(req.body?.paymentNote || req.body?.note || '').trim();
+      const collectorRole = String(req.user?.role || 'SECRETARY').toUpperCase();
+
       const applySecretaryAdditions = (target) => {
         const existingActs = Array.isArray(target.extraActs) ? target.extraActs : [];
         const mergedActs = cleanSecActs.length > 0 ? [...existingActs, ...cleanSecActs] : existingActs;
@@ -284,12 +292,34 @@ router.patch(
         const finalActe = secLabels.length > 0
           ? `${target.acte || 'Consultation'} + ${secLabels.join(' + ')}`
           : (target.acte || 'Consultation');
+
+        let resolvedPaid = finalTotal;
+        if (paymentMode === 'Impayé') {
+          resolvedPaid = 0;
+        } else if (rawAmountPaid !== undefined && rawAmountPaid !== null && rawAmountPaid !== '') {
+          const parsed = Number(rawAmountPaid);
+          if (Number.isFinite(parsed)) {
+            resolvedPaid = Math.max(0, Math.min(finalTotal, Math.round(parsed * 100) / 100));
+          }
+        }
+        const resolvedRemaining = Math.max(0, Math.round((finalTotal - resolvedPaid) * 100) / 100);
+        let resolvedPaymentStatus = 'PAID';
+        if (finalTotal > 0 && resolvedPaid <= 0) {
+          resolvedPaymentStatus = 'UNPAID';
+        } else if (resolvedRemaining > 0 && resolvedPaid > 0) {
+          resolvedPaymentStatus = 'PARTIAL';
+        }
+
         target.extraActs = mergedActs;
         target.acte = finalActe;
         target.total = finalTotal;
         target.partPatient = finalTotal;
+        target.amountPaid = resolvedPaid;
+        target.remainingAmount = resolvedRemaining;
+        target.paymentStatus = resolvedPaymentStatus;
+        target.paymentDueDate = resolvedRemaining > 0 && paymentDueDate ? String(paymentDueDate).slice(0, 10) : null;
         target.status = 'PAID';
-        target.paymentMode = paymentMode;
+        target.paymentMode = resolvedPaymentStatus === 'UNPAID' ? 'Impayé' : paymentMode;
         target.collectedBy = collectedBy;
         target.collectedAt = collectedAt;
       };
@@ -310,16 +340,20 @@ router.patch(
         await mysqlDb.query(
           `UPDATE checkout_handoffs
              SET status = 'PAID', payment_mode = ?, collected_by = ?, collected_at = ?,
-                 acte = ?, extra_acts = ?, total = ?, part_patient = ?
+                 acte = ?, extra_acts = ?, total = ?, part_patient = ?,
+                 amount_paid = ?, remaining_amount = ?, payment_due_date = ?
            WHERE id = ?`,
           [
-            paymentMode,
+            item.paymentMode,
             collectedBy,
             mysqlDb.toMySqlDate(collectedAt),
             item.acte,
             JSON.stringify(item.extraActs),
             item.total,
             item.partPatient,
+            item.amountPaid,
+            item.remainingAmount,
+            item.paymentDueDate || null,
             id
           ]
         );
@@ -332,20 +366,56 @@ router.patch(
         applySecretaryAdditions(item);
       }
 
-      // Also mark the linked appointment as PAID (and sync updated total/acte if secretary added nursing acts)
+      // Record an auditable installment row in `appointment_payments` whenever actual cash/card/check > 0 is collected
+      const paymentRecordId = `pay-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      const installmentRow = item.amountPaid > 0 ? {
+        id: paymentRecordId,
+        appointmentId: item.appointmentId || item.id,
+        doctorId: item.doctorId,
+        patientId: null,
+        patientName: item.patientName || 'Patient',
+        amount: item.amountPaid,
+        paymentMode: item.paymentMode || paymentMode,
+        receivedById: req.user?.uuid || null,
+        receivedByName: collectedBy,
+        receivedByRole: collectorRole,
+        note: paymentNote || (item.paymentStatus === 'PARTIAL' ? `Acompte (${item.amountPaid}/${item.total} TND)` : 'Règlement intégral'),
+        createdAt: collectedAt
+      } : null;
+
+      if (installmentRow) {
+        try {
+          db.insert('appointmentPayments', installmentRow);
+        } catch (e) {
+          console.warn('[Checkout] appointmentPayments insert note:', e.message);
+        }
+      }
+
+      // Also sync the linked appointment with PAID / PARTIAL / UNPAID status & installment history
       if (item.appointmentId) {
         try {
-          const isUnpaid = paymentMode === 'Impayé';
+          const existingApt = db.findOne('appointments', (a) => String(a.id) === String(item.appointmentId));
+          const prevHistory = Array.isArray(existingApt?.paymentHistory) ? existingApt.paymentHistory : [];
+          const nextHistory = installmentRow ? [...prevHistory, installmentRow] : prevHistory;
+          const statusLabel = item.paymentStatus === 'UNPAID'
+            ? 'Terminée (Impayé)'
+            : item.paymentStatus === 'PARTIAL'
+              ? `Paiement Partiel (${item.amountPaid}/${item.total} TND)`
+              : 'Terminée & Réglée';
           db.update('appointments', (a) => String(a.id) === String(item.appointmentId), {
-            paid: !isUnpaid,
-            paymentStatus: isUnpaid ? 'UNPAID' : 'PAID',
-            mode: paymentMode,
+            paid: item.paymentStatus === 'PAID',
+            paymentStatus: item.paymentStatus,
+            amountPaid: item.amountPaid,
+            remainingAmount: item.remainingAmount,
+            paymentDueDate: item.paymentDueDate || null,
+            paymentHistory: nextHistory,
+            mode: item.paymentMode,
             acte: item.acte,
             extraActs: item.extraActs,
             total: item.total,
             partPatient: item.total,
             fee: `${item.total} TND`,
-            statut: isUnpaid ? 'Terminée (Impayé)' : 'Terminée & Réglée',
+            statut: statusLabel,
             collectedBy,
             validatedBy: collectedBy,
             collectedAt
@@ -353,15 +423,33 @@ router.patch(
         } catch {}
       }
 
+      item.paymentHistory = installmentRow ? [installmentRow] : [];
+
       const io = req.app.get('io');
       if (io) {
         io.to(`doctor:${item.doctorId}`).emit('checkout:paid', item);
         io.emit('checkout:paid', item);
+        if (item.appointmentId) {
+          io.to(`doctor:${item.doctorId}`).emit('appointment:updated', {
+            id: item.appointmentId,
+            updates: {
+              paymentStatus: item.paymentStatus,
+              amountPaid: item.amountPaid,
+              remainingAmount: item.remainingAmount
+            }
+          });
+        }
       }
+
+      const confirmMsg = item.paymentStatus === 'PARTIAL'
+        ? `Acompte encaissé (${item.amountPaid} / ${item.total} TND • Reste ${item.remainingAmount} TND).`
+        : item.paymentStatus === 'UNPAID'
+          ? `Enregistré comme impayé (${item.total} TND).`
+          : `Encaissement confirmé (${item.total} TND • ${item.paymentMode}).`;
 
       res.json({
         success: true,
-        message: `Encaissement confirmé (${item.total} TND • ${paymentMode}).`,
+        message: confirmMsg,
         data: item
       });
     } catch (err) {
