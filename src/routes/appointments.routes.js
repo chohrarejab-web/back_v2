@@ -1657,7 +1657,7 @@ router.get('/:id/payments', verifyToken, (req, res) => {
 });
 
 // POST /api/appointments/:id/payments - Record a new partial or final balance payment
-router.post('/:id/payments', verifyToken, (req, res) => {
+router.post('/:id/payments', verifyToken, async (req, res) => {
   try {
     const callerRole = String(req.user?.role || '').toUpperCase();
     const isStaff = ['DOCTOR', 'PRATICIEN', 'SECRETARY', 'SECRETAIRE', 'ADMIN', 'SUPER_ADMIN'].includes(callerRole);
@@ -1666,17 +1666,44 @@ router.post('/:id/payments', verifyToken, (req, res) => {
     }
 
     const aptId = String(req.params.id);
-    const apt = db.findOne('appointments', (a) => String(a.id) === aptId);
-    if (!apt) {
-      return res.status(404).json({ success: false, message: 'Rendez-vous introuvable.' });
+    const mysqlDb = db.mysql;
+    let apt = db.findOne('appointments', (a) => String(a.id) === aptId);
+    let checkoutRow = null;
+
+    if (!apt && mysqlDb && mysqlDb.isMysqlConnected()) {
+      try {
+        const chkRes = await mysqlDb.query(
+          'SELECT * FROM checkout_handoffs WHERE id = ? OR appointment_id = ? LIMIT 1',
+          [aptId, aptId]
+        );
+        if (chkRes.rows && chkRes.rows.length > 0) {
+          checkoutRow = chkRes.rows[0];
+          if (checkoutRow.appointment_id) {
+            apt = db.findOne('appointments', (a) => String(a.id) === String(checkoutRow.appointment_id));
+          }
+        }
+      } catch (e) {
+        console.warn('[Payments] checkout_handoffs lookup note:', e.message);
+      }
     }
+
+    if (!apt && !checkoutRow) {
+      return res.status(404).json({ success: false, message: 'Rendez-vous ou encaissement introuvable.' });
+    }
+
+    const targetDoctorId = apt?.doctorId || checkoutRow?.doctor_id || null;
     const isAdmin = callerRole === 'ADMIN' || callerRole === 'SUPER_ADMIN';
-    if (!isAdmin && req.user?.doctorId && apt.doctorId && String(apt.doctorId) !== String(req.user.doctorId)) {
+    if (!isAdmin && req.user?.doctorId && targetDoctorId && String(targetDoctorId) !== String(req.user.doctorId)) {
       return res.status(403).json({ success: false, message: 'Ce rendez-vous appartient à un autre cabinet.' });
     }
 
-    const total = Number(apt.total ?? parseFloat(String(apt.fee || '0').replace(/[^0-9.]/g, ''))) || 0;
-    const prevPaid = Number(apt.amountPaid ?? (apt.paymentStatus === 'PAID' ? total : 0)) || 0;
+    const effectiveAptId = apt ? String(apt.id) : (checkoutRow?.appointment_id ? String(checkoutRow.appointment_id) : aptId);
+    const total = apt
+      ? (Number(apt.total ?? parseFloat(String(apt.fee || '0').replace(/[^0-9.]/g, ''))) || 0)
+      : (Number(checkoutRow?.total) || 0);
+    const prevPaid = apt
+      ? (Number(apt.amountPaid ?? (apt.paymentStatus === 'PAID' ? total : 0)) || 0)
+      : (Number(checkoutRow?.amount_paid) || 0);
     const prevRemaining = Math.max(0, Math.round((total - prevPaid) * 100) / 100);
 
     const rawAmount = Number(req.body?.amount);
@@ -1689,7 +1716,7 @@ router.post('/:id/payments', verifyToken, (req, res) => {
 
     const paymentMode = String(req.body?.paymentMode || req.body?.mode || 'Espèces').trim();
     const note = String(req.body?.note || '').trim();
-    const nextDueDate = req.body?.paymentDueDate || req.body?.dueDate || apt.paymentDueDate || null;
+    const nextDueDate = req.body?.paymentDueDate || req.body?.dueDate || apt?.paymentDueDate || checkoutRow?.payment_due_date || null;
 
     const dbUser = req.user?.uuid ? db.findOne('users', (u) => u.uuid === req.user.uuid) : null;
     const receivedByName = String(dbUser?.name || req.user?.name || 'Secrétariat').trim();
@@ -1701,10 +1728,10 @@ router.post('/:id/payments', verifyToken, (req, res) => {
 
     const installment = {
       id: `pay-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-      appointmentId: aptId,
-      doctorId: apt.doctorId,
-      patientId: apt.patientId || null,
-      patientName: apt.patientName || 'Patient',
+      appointmentId: effectiveAptId,
+      doctorId: targetDoctorId,
+      patientId: apt?.patientId || null,
+      patientName: apt?.patientName || checkoutRow?.patient_name || 'Patient',
       amount: cleanAmount,
       paymentMode,
       receivedById: req.user?.uuid || null,
@@ -1716,44 +1743,89 @@ router.post('/:id/payments', verifyToken, (req, res) => {
 
     db.insert('appointmentPayments', installment);
 
-    const prevHistory = Array.isArray(apt.paymentHistory) ? apt.paymentHistory : [];
-    const nextHistory = [...prevHistory, installment];
+    const existingAllPayments = (db.getCollection('appointmentPayments') || [])
+      .filter((p) => String(p.appointmentId) === effectiveAptId || String(p.appointmentId) === aptId)
+      .sort((a, b) => new Date(a.createdAt || 0) - new Date(b.createdAt || 0));
+    const prevHistory = Array.isArray(apt?.paymentHistory) ? apt.paymentHistory : [];
+    const nextHistory = existingAllPayments.length > 0 ? existingAllPayments : [...prevHistory, installment];
+
     const nextStatut = newStatus === 'PAID'
       ? 'Terminée & Réglée'
       : `Paiement Partiel (${newPaid}/${total} TND)`;
 
-    const updatedApt = db.update('appointments', (a) => String(a.id) === aptId, {
-      paid: newStatus === 'PAID',
-      paymentStatus: newStatus,
-      amountPaid: newPaid,
-      remainingAmount: newRemaining,
-      paymentDueDate: newRemaining > 0 ? nextDueDate : null,
-      paymentHistory: nextHistory,
-      mode: paymentMode,
-      statut: nextStatut,
-      collectedBy: receivedByName,
-      validatedBy: receivedByName,
-      collectedAt: nowIso,
-      billingDetails: {
-        ...(apt.billingDetails && typeof apt.billingDetails === 'object' ? apt.billingDetails : {}),
-        total,
-        mode: paymentMode,
+    let updatedApt = null;
+    if (apt) {
+      updatedApt = db.update('appointments', (a) => String(a.id) === String(apt.id), {
+        paid: newStatus === 'PAID',
         paymentStatus: newStatus,
         amountPaid: newPaid,
         remainingAmount: newRemaining,
         paymentDueDate: newRemaining > 0 ? nextDueDate : null,
         paymentHistory: nextHistory,
-        paid: newStatus === 'PAID',
+        mode: paymentMode,
         statut: nextStatut,
         collectedBy: receivedByName,
-        validatedBy: receivedByName
+        validatedBy: receivedByName,
+        collectedAt: nowIso,
+        billingDetails: {
+          ...(apt.billingDetails && typeof apt.billingDetails === 'object' ? apt.billingDetails : {}),
+          total,
+          mode: paymentMode,
+          paymentStatus: newStatus,
+          amountPaid: newPaid,
+          remainingAmount: newRemaining,
+          paymentDueDate: newRemaining > 0 ? nextDueDate : null,
+          paymentHistory: nextHistory,
+          paid: newStatus === 'PAID',
+          statut: nextStatut,
+          collectedBy: receivedByName,
+          validatedBy: receivedByName
+        }
+      });
+    }
+
+    // Keep checkout_handoffs in sync so Caisse refresh always reflects the updated paid/remaining totals
+    if (mysqlDb && mysqlDb.isMysqlConnected()) {
+      try {
+        await mysqlDb.query(
+          `UPDATE checkout_handoffs
+              SET amount_paid = ?, remaining_amount = ?, payment_due_date = ?,
+                  payment_mode = ?, collected_by = ?, collected_at = ?
+            WHERE appointment_id = ? OR id = ?`,
+          [
+            newPaid,
+            newRemaining,
+            newRemaining > 0 && nextDueDate ? String(nextDueDate).slice(0, 10) : null,
+            paymentMode,
+            receivedByName,
+            mysqlDb.toMySqlDate(nowIso),
+            effectiveAptId,
+            aptId
+          ]
+        );
+      } catch (e) {
+        console.warn('[Payments] checkout_handoffs sync note:', e.message);
       }
-    });
+    }
+
+    const responseApt = updatedApt || {
+      id: effectiveAptId,
+      doctorId: targetDoctorId,
+      total,
+      amountPaid: newPaid,
+      remainingAmount: newRemaining,
+      paymentStatus: newStatus,
+      paymentDueDate: newRemaining > 0 ? nextDueDate : null,
+      paymentHistory: nextHistory,
+      mode: paymentMode,
+      statut: nextStatut,
+      collectedBy: receivedByName
+    };
 
     const io = req.app.get('io');
-    if (io) {
-      io.to(`doctor:${apt.doctorId}`).emit('appointment:updated', {
-        id: aptId,
+    if (io && targetDoctorId) {
+      io.to(`doctor:${targetDoctorId}`).emit('appointment:updated', {
+        id: effectiveAptId,
         updates: {
           paymentStatus: newStatus,
           amountPaid: newPaid,
@@ -1770,7 +1842,7 @@ router.post('/:id/payments', verifyToken, (req, res) => {
         : `Versement enregistré (${cleanAmount} TND • Reste ${newRemaining} TND).`,
       data: {
         installment,
-        appointment: updatedApt
+        appointment: responseApt
       }
     });
   } catch (err) {
