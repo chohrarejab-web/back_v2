@@ -1275,19 +1275,31 @@ async function handleDbStatus(req, res) {
 router.get('/database/mysql-status', handleDbStatus);
 router.get('/database/postgres-status', handleDbStatus);
 
-// POST /api/admin/sql - Interactive SQL Console Execution
+// POST /api/admin/sql - Interactive SQL Console Execution (Disabled by default; read-only in dev opt-in)
 router.post('/sql', async (req, res) => {
-  if (process.env.NODE_ENV === 'production') {
+  if (process.env.NODE_ENV === 'production' || process.env.ENABLE_ADMIN_SQL_CONSOLE !== 'true') {
     return res.status(403).json({
       success: false,
       error: 'ENDPOINT_DISABLED_IN_PRODUCTION',
-      message: 'La console SQL interactive est désactivée en production.'
+      message: 'La console SQL interactive est désactivée par défaut (sécurité production).'
     });
   }
   try {
     const { query: sqlQuery } = req.body;
     if (!sqlQuery || typeof sqlQuery !== 'string') {
       return res.status(400).json({ success: false, message: 'Paramètre SQL query requis.' });
+    }
+
+    // Defense-in-depth: even when opted-in locally, allow ONLY single read-only SELECT/SHOW/DESCRIBE statements
+    const trimmedSql = sqlQuery.trim().replace(/;+\s*$/, '');
+    const startsReadOnly = /^(SELECT|SHOW|DESCRIBE|DESC|EXPLAIN)\b/i.test(trimmedSql);
+    const hasForbiddenSql = /(;|--|\/\*|\b(INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|CREATE|REPLACE|GRANT|REVOKE|LOAD_FILE|OUTFILE|DUMPFILE|CALL|EXEC|SET)\b)/i.test(trimmedSql);
+    if (!startsReadOnly || hasForbiddenSql) {
+      return res.status(403).json({
+        success: false,
+        error: 'SQL_READONLY_VIOLATION',
+        message: 'Seules les requêtes en lecture seule (SELECT / SHOW / DESCRIBE) sans point-virgule sont autorisées.'
+      });
     }
 
     const start = Date.now();

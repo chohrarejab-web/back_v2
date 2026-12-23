@@ -99,13 +99,27 @@ async function query(text, params = []) {
     throw new Error('MySQL pool is not initialized');
   }
   const start = Date.now();
+  const command = (String(text).trim().split(/\s+/)[0] || 'QUERY').toUpperCase();
+  const usePrepared = Array.isArray(params) && params.length > 0 && ['SELECT', 'INSERT', 'UPDATE', 'DELETE'].includes(command);
   try {
-    const [result, fields] = await pool.query(text, params);
+    let result, fields;
+    if (usePrepared) {
+      try {
+        [result, fields] = await pool.execute(text, params);
+      } catch (psErr) {
+        if (psErr && (psErr.code === 'ER_UNSUPPORTED_PS' || psErr.code === 'ER_WRONG_ARGUMENTS')) {
+          [result, fields] = await pool.query(text, params);
+        } else {
+          throw psErr;
+        }
+      }
+    } else {
+      [result, fields] = await pool.query(text, params);
+    }
     const duration = Date.now() - start;
     const isRowArray = Array.isArray(result);
     const rows = isRowArray ? result : [];
     const rowCount = isRowArray ? result.length : (result?.affectedRows ?? 0);
-    const command = (String(text).trim().split(/\s+/)[0] || 'QUERY').toUpperCase();
 
     if (process.env.DEBUG_SQL === 'true') {
       console.log('[MySQL] Executed query', { text, duration, rows: rowCount });

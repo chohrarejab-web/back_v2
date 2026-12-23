@@ -533,10 +533,13 @@ router.post(['/mark-all-read', '/mark-all-unread'], verifyToken, (req, res) => {
     });
     db.save();
 
-    // Single batch SQL update instead of N queries
-    if (updatedIds.length > 0 && db.isPostgresConnected && db.isPostgresConnected()) {
-      db.query('UPDATE notifications SET read = $1 WHERE id = ANY($2::text[]);', [read, updatedIds])
-        .catch(err => console.warn('[PostgreSQL Batch Sync] notifications markAllRead:', err.message));
+    // Single batch MySQL parameterized update instead of N queries
+    if (updatedIds.length > 0 && db.isMysqlConnected && db.isMysqlConnected()) {
+      const placeholders = updatedIds.map(() => '?').join(', ');
+      db.query(
+        `UPDATE notifications SET \`read\` = ? WHERE id IN (${placeholders});`,
+        [read ? 1 : 0, ...updatedIds]
+      ).catch(err => console.warn('[MySQL Batch Sync] notifications markAllRead:', err.message));
     }
 
     const io = req.app.get('io');
