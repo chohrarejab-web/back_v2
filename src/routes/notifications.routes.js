@@ -5,6 +5,14 @@ const pushService = require('../services/push.service');
 
 const router = express.Router();
 
+// Admin bell strictly receives only new doctor (praticien) join requests
+function isNewDoctorAdminNotif(n) {
+  if (!n) return false;
+  if (n.space !== 'admin') return false;
+  if (n.category === 'praticien_new') return true;
+  return /nouvelle demande praticien/i.test(String(n.title || ''));
+}
+
 // Helper to push a notification from any backend route and broadcast live via Socket.io
 function broadcastNotification(io, {
   space = 'all',
@@ -55,35 +63,38 @@ function broadcastNotification(io, {
   db.save();
 
   if (io) {
-    // Targeted room emission strictly per actor/space (avoids 1000-user broadcast storms)
+    // Targeted room emission strictly per actor/space (avoids 1000-user broadcast storms
+    // and keeps the Admin room strictly limited to new praticien join requests)
     if (space === 'doctor' && doctorId) {
-      io.to(`doctor:${doctorId}`).to(`cabinet:${doctorId}`).to('admin').emit('notif:new', newNotif);
-      io.to(`doctor:${doctorId}`).to(`cabinet:${doctorId}`).to('admin').emit('notif:broadcast', newNotif);
+      io.to(`doctor:${doctorId}`).to(`cabinet:${doctorId}`).emit('notif:new', newNotif);
+      io.to(`doctor:${doctorId}`).to(`cabinet:${doctorId}`).emit('notif:broadcast', newNotif);
     } else if (space === 'patient' && (patientId || userId)) {
       const pid = patientId || userId;
-      io.to(`patient:${pid}`).to('admin').emit('notif:new', newNotif);
-      io.to(`patient:${pid}`).to('admin').emit('notif:broadcast', newNotif);
+      io.to(`patient:${pid}`).emit('notif:new', newNotif);
+      io.to(`patient:${pid}`).emit('notif:broadcast', newNotif);
     } else if (space === 'patient' && doctorId) {
       // Doctor-scoped patient alert (delay, queue update, cabinet broadcast): deliver to every active patient of this doctor
       const activePids = pushService.resolveDoctorActivePatientIds(doctorId);
       if (activePids.length > 0) {
-        let emitter = io.to('admin');
-        for (const pid of activePids) {
-          emitter = emitter.to(`patient:${pid}`);
+        let emitter = io.to(`patient:${activePids[0]}`);
+        for (let i = 1; i < activePids.length; i++) {
+          emitter = emitter.to(`patient:${activePids[i]}`);
         }
         emitter.emit('notif:new', newNotif);
         emitter.emit('notif:broadcast', newNotif);
-      } else {
-        io.to('admin').emit('notif:new', newNotif);
       }
     } else if ((space === 'secretaire' || space === 'secretary') && doctorId) {
-      io.to(`doctor:${doctorId}`).to(`secretaire:${doctorId}`).to('admin').emit('notif:new', newNotif);
-      io.to(`doctor:${doctorId}`).to(`secretaire:${doctorId}`).to('admin').emit('notif:broadcast', newNotif);
+      io.to(`doctor:${doctorId}`).to(`secretaire:${doctorId}`).emit('notif:new', newNotif);
+      io.to(`doctor:${doctorId}`).to(`secretaire:${doctorId}`).emit('notif:broadcast', newNotif);
     } else if (space === 'all' || space === 'public') {
       io.emit('notif:new', newNotif);
       io.emit('notif:broadcast', newNotif);
-    } else {
-      io.to('admin').emit('notif:new', newNotif);
+    } else if (space === 'admin') {
+      // Admin only receives live notifications for new doctor (praticien) requests
+      if (isNewDoctorAdminNotif(newNotif)) {
+        io.to('admin').emit('notif:new', newNotif);
+        io.to('admin').emit('notif:broadcast', newNotif);
+      }
     }
   }
 
@@ -183,11 +194,16 @@ router.get('/', verifyToken, (req, res) => {
     }
     let list = db.data.notifications || [];
 
-    if (space && space !== 'all') {
-      list = list.filter(n => n.space === space || n.space === 'public' || n.space === 'all');
-    }
-    if (category && category !== 'all') {
-      list = list.filter(n => n.category === category);
+    if (space === 'admin' || (isAdmin && category === 'praticien_new')) {
+      // Admin notification bell strictly shows only new praticien (doctor) requests
+      list = list.filter(isNewDoctorAdminNotif);
+    } else {
+      if (space && space !== 'all') {
+        list = list.filter(n => n.space === space || n.space === 'public' || n.space === 'all');
+      }
+      if (category && category !== 'all') {
+        list = list.filter(n => n.category === category);
+      }
     }
     if (unread === 'true') {
       list = list.filter(n => !n.read);
@@ -485,8 +501,12 @@ router.post(['/mark-all-read', '/mark-all-unread'], verifyToken, (req, res) => {
 
     const updatedIds = [];
     list.forEach(n => {
-      const spaceMatch = !space || space === 'all' || n.space === 'all' || n.space === 'public' || n.space === space;
-      if (!spaceMatch) return;
+      if (space === 'admin') {
+        if (!isNewDoctorAdminNotif(n)) return;
+      } else {
+        const spaceMatch = !space || space === 'all' || n.space === 'all' || n.space === 'public' || n.space === space;
+        if (!spaceMatch) return;
+      }
 
       if (space === 'doctor' && (doctorId || activeDocName)) {
         if (n.doctorId && doctorId && n.doctorId !== doctorId) return;
@@ -610,6 +630,9 @@ router.delete('/', verifyToken, (req, res) => {
       if (user) {
         user.notifsClearedAt = new Date().toISOString();
       }
+    } else if (space === 'admin') {
+      // Clear ONLY admin new-doctor notifications, leaving doctor/patient notifications untouched
+      db.data.notifications = (db.data.notifications || []).filter(n => !isNewDoctorAdminNotif(n));
     } else {
       db.data.notifications = (db.data.notifications || []).filter(n => n.space !== space && n.space !== 'all');
     }

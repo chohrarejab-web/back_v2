@@ -1020,7 +1020,7 @@ router.post('/request', (req, res) => {
       icon: '👨‍⚕️',
       title: 'Nouvelle Demande Praticien',
       message: `${newRequest.name} (${newRequest.spec})`,
-      category: 'system',
+      category: 'praticien_new',
       actionUrl: '../Admin_pages/admin-db.html?tab=praticiens'
     });
 
