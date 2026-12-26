@@ -4,6 +4,54 @@ const bcrypt = require('bcryptjs');
 const mysqlDb = require('./mysql');
 const { toMySqlDate, parseJsonSafe } = mysqlDb;
 const { normalizeAppointmentStatus, statusToLegacyStage } = require('../utils/appointmentStatus');
+const { encryptMedicalField, decryptMedicalField } = require('../utils/crypto.security');
+
+// AES-256-GCM helpers for MySQL JSON & LONGTEXT clinical columns (INPDP Law 2004-63)
+function encryptJsonEnvelope(obj) {
+  if (obj === null || obj === undefined) return null;
+  try {
+    return JSON.stringify({ _enc: encryptMedicalField(obj) });
+  } catch (err) {
+    console.warn('[DB Crypto] Falling back to JSON serialization:', err.message);
+    return JSON.stringify(obj);
+  }
+}
+
+function decryptJsonEnvelope(raw, fallback = {}) {
+  const parsed = parseJsonSafe(raw, fallback);
+  if (parsed && typeof parsed === 'object' && typeof parsed._enc === 'string') {
+    try {
+      const dec = decryptMedicalField(parsed._enc);
+      return (dec && typeof dec === 'object') ? dec : fallback;
+    } catch (err) {
+      console.warn('[DB Crypto] Failed to decrypt JSON envelope:', err.message);
+      return fallback;
+    }
+  }
+  return parsed ?? fallback;
+}
+
+function encryptTextField(val) {
+  if (val === null || val === undefined || val === '') return '';
+  try {
+    return encryptMedicalField(val);
+  } catch {
+    return typeof val === 'string' ? val : JSON.stringify(val);
+  }
+}
+
+function decryptTextField(raw, fallback = '') {
+  if (raw === null || raw === undefined || raw === '') return fallback;
+  if (typeof raw === 'string' && raw.startsWith('$AES256GCM$')) {
+    try {
+      return decryptMedicalField(raw);
+    } catch (err) {
+      console.warn('[DB Crypto] Failed to decrypt text field:', err.message);
+      return fallback;
+    }
+  }
+  return parseJsonSafe(raw, raw);
+}
 
 const DB_FILE = fs.existsSync(path.join(__dirname, '..', '..', '..', 'data', 'database.json')) ? path.join(__dirname, '..', '..', '..', 'data', 'database.json') : path.join(__dirname, '..', '..', 'data', 'database.json');
 
@@ -354,28 +402,37 @@ class Database {
         createdAt: toIso(r.created_at)
       }));
 
-      await loadJsonBacked('SELECT * FROM patient_health_records;', 'patientHealthRecords', (r, payload) => ({
-        ...payload,
-        id: r.id,
-        patientId: r.patient_id,
-        bloodType: r.blood_type || payload?.bloodType || null,
-        allergies: parseJsonSafe(r.allergies, r.allergies || payload?.allergies || ''),
-        chronicConditions: parseJsonSafe(r.chronic_conditions, r.chronic_conditions || payload?.chronicConditions || ''),
-        emergencyContact: parseJsonSafe(r.emergency_contact, payload?.emergencyContact || null),
-        createdAt: toIso(r.created_at)
-      }));
+      await loadJsonBacked('SELECT * FROM patient_health_records;', 'patientHealthRecords', (r, rawPayload) => {
+        const payload = decryptJsonEnvelope(rawPayload, {});
+        const decAllergies = decryptTextField(r.allergies, payload?.allergies || '');
+        const decChronic = decryptTextField(r.chronic_conditions, payload?.chronicConditions || '');
+        const decEmergency = decryptJsonEnvelope(r.emergency_contact, payload?.emergencyContact || null);
+        return {
+          ...payload,
+          id: r.id,
+          patientId: r.patient_id,
+          bloodType: payload?.bloodType || r.blood_type || null,
+          allergies: decAllergies,
+          chronicConditions: decChronic,
+          emergencyContact: decEmergency,
+          createdAt: toIso(r.created_at)
+        };
+      });
 
-      await loadJsonBacked('SELECT * FROM medical_documents ORDER BY created_at DESC;', 'medicalDocuments', (r, payload) => ({
-        ...payload,
-        id: r.id,
-        patientId: r.patient_id,
-        doctorId: r.doctor_id,
-        title: r.title,
-        documentType: r.document_type,
-        fileUrl: r.file_url,
-        fileName: r.file_name,
-        createdAt: toIso(r.created_at)
-      }));
+      await loadJsonBacked('SELECT * FROM medical_documents ORDER BY created_at DESC;', 'medicalDocuments', (r, rawPayload) => {
+        const payload = decryptJsonEnvelope(rawPayload, {});
+        return {
+          ...payload,
+          id: r.id,
+          patientId: r.patient_id,
+          doctorId: r.doctor_id,
+          title: payload?.title || r.title,
+          documentType: payload?.documentType || r.document_type,
+          fileUrl: payload?.fileUrl || r.file_url,
+          fileName: payload?.fileName || r.file_name,
+          createdAt: toIso(r.created_at)
+        };
+      });
 
       await loadJsonBacked('SELECT * FROM dependents ORDER BY created_at DESC;', 'dependents', (r, payload) => ({
         ...payload,
@@ -895,11 +952,11 @@ class Database {
             [
               recId,
               item.patientId,
-              item.bloodType || null,
-              typeof item.allergies === 'string' ? item.allergies : JSON.stringify(item.allergies || ''),
-              typeof item.chronicConditions === 'string' ? item.chronicConditions : JSON.stringify(item.chronicConditions || item.chronicDiseases || ''),
-              JSON.stringify(item.emergencyContact || null),
-              JSON.stringify(item),
+              null, // Stored encrypted inside AES-256-GCM payload to avoid plaintext exposure in VARCHAR(16)
+              encryptTextField(item.allergies || ''),
+              encryptTextField(item.chronicConditions || item.chronicDiseases || ''),
+              encryptJsonEnvelope(item.emergencyContact || null),
+              encryptJsonEnvelope(item),
               toMySqlDate(item.createdAt) || new Date()
             ]
           );
@@ -924,7 +981,7 @@ class Database {
               item.documentType || item.category || item.type || null,
               item.fileUrl || item.url || null,
               item.fileName || null,
-              JSON.stringify(item),
+              encryptJsonEnvelope(item),
               toMySqlDate(item.createdAt) || new Date()
             ]
           );

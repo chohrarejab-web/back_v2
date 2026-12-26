@@ -467,6 +467,14 @@ server.on('error', (err) => {
   }
 });
 
+// Start Automated INPDP Data Retention & Cleanup Scheduler (daily)
+const { startRetentionScheduler } = require('./src/services/retention.service');
+startRetentionScheduler({
+  activePasswordResets: authRoutes.activePasswordResets,
+  verifiedResetTokens: authRoutes.verifiedResetTokens,
+  active2FASessions: authRoutes.active2FASessions
+});
+
 // Start Server
 server.listen(PORT, () => {
   console.log(`

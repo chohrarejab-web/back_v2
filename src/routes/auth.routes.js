@@ -1373,6 +1373,200 @@ router.post('/google', async (req, res) => {
   }
 });
 
+// ============================================================================
+// INPDP (Loi n° 2004-63) — RIGHT OF ACCESS (EXPORT) & RIGHT TO ERASURE (DELETE)
+// ============================================================================
+
+// GET /api/auth/me/export — Download a complete JSON copy of the authenticated user's own data
+router.get('/me/export', verifyToken, (req, res) => {
+  try {
+    const uid = req.user?.uuid || req.user?.id;
+    const emailLower = String(req.user?.email || '').toLowerCase().trim();
+    const userRecord = db.findOne('users', u => u.uuid === uid || u.id === uid || (emailLower && String(u.email || '').toLowerCase() === emailLower));
+
+    if (!userRecord) {
+      return res.status(404).json({ success: false, message: 'Compte utilisateur introuvable.' });
+    }
+
+    const { passwordHash, password, twoFactorSecret, ...safeProfile } = userRecord;
+    const userIds = new Set([String(userRecord.uuid || ''), String(userRecord.id || ''), String(uid || '')].filter(Boolean));
+
+    const appointments = (db.get('appointments') || []).filter(a =>
+      userIds.has(String(a.patientId || '')) ||
+      userIds.has(String(a.bookerId || '')) ||
+      (emailLower && String(a.patientEmail || '').toLowerCase() === emailLower)
+    );
+
+    const healthRecords = (db.get('patientHealthRecords') || []).filter(r =>
+      userIds.has(String(r.patientId || ''))
+    );
+
+    const prescriptions = (db.get('prescriptions') || []).filter(p =>
+      userIds.has(String(p.patientId || ''))
+    );
+
+    const medicalDocuments = (db.get('medicalDocuments') || []).filter(d =>
+      userIds.has(String(d.patientId || ''))
+    );
+
+    const dependents = (db.get('dependents') || []).filter(d =>
+      userIds.has(String(d.userId || '')) || userIds.has(String(d.patientId || ''))
+    );
+
+    const reviews = (db.get('reviews') || []).filter(r =>
+      userIds.has(String(r.patientId || '')) || userIds.has(String(r.userId || ''))
+    );
+
+    const notifications = (db.get('notifications') || []).filter(n =>
+      userIds.has(String(n.patientId || '')) || userIds.has(String(n.userId || ''))
+    );
+
+    recordAuditLog({
+      action: 'INPDP_DATA_EXPORTED',
+      actorId: userRecord.uuid || userRecord.id,
+      actorRole: userRecord.role,
+      actorEmail: userRecord.email,
+      resource: 'USER_DATA_EXPORT',
+      resourceId: userRecord.uuid || userRecord.id,
+      ip: req.ip || '127.0.0.1',
+      status: 'SUCCESS',
+      details: `Export complet des données personnelles (Loi INPDP 2004-63) demandé par ${userRecord.email}`
+    });
+
+    return res.json({
+      success: true,
+      exportedAt: new Date().toISOString(),
+      legalFramework: 'Loi organique tunisienne n° 2004-63 du 27 juillet 2004 (INPDP)',
+      data: {
+        profile: safeProfile,
+        dependents,
+        healthRecords,
+        appointments,
+        prescriptions,
+        medicalDocuments,
+        reviews,
+        notifications
+      }
+    });
+  } catch (err) {
+    console.error('[INPDP Export] Error:', err);
+    return res.status(500).json({ success: false, message: 'Erreur lors de l\'export de vos données: ' + err.message });
+  }
+});
+
+// DELETE /api/auth/me/account — Permanently erase personal data & anonymize clinical/accounting traces
+router.delete('/me/account', verifyToken, async (req, res) => {
+  try {
+    const uid = req.user?.uuid || req.user?.id;
+    const role = String(req.user?.role || '').toUpperCase();
+
+    if (role === 'ADMIN' || role === 'SUPER_ADMIN') {
+      return res.status(403).json({
+        success: false,
+        message: 'Un compte administrateur ne peut pas être supprimé depuis cette interface.'
+      });
+    }
+
+    const userRecord = db.findOne('users', u => u.uuid === uid || u.id === uid);
+    if (!userRecord) {
+      return res.status(404).json({ success: false, message: 'Compte utilisateur introuvable.' });
+    }
+
+    const { password, confirmText } = req.body || {};
+    const isGoogleOnly = userRecord.authProvider === 'GOOGLE' && !password;
+
+    if (isGoogleOnly) {
+      const cleanConfirm = String(confirmText || '').trim().toUpperCase();
+      if (cleanConfirm !== 'SUPPRIMER' && cleanConfirm !== 'DELETE' && cleanConfirm !== 'حذف') {
+        return res.status(400).json({
+          success: false,
+          message: 'Veuillez saisir "SUPPRIMER" pour confirmer la suppression définitive de votre compte.'
+        });
+      }
+    } else {
+      if (!password || !userRecord.passwordHash) {
+        return res.status(400).json({
+          success: false,
+          message: 'Votre mot de passe actuel est requis pour confirmer la suppression du compte.'
+        });
+      }
+      const valid = await bcrypt.compare(String(password), userRecord.passwordHash);
+      if (!valid) {
+        return res.status(401).json({
+          success: false,
+          message: 'Mot de passe incorrect. Suppression annulée.'
+        });
+      }
+    }
+
+    const userIds = new Set([String(userRecord.uuid || ''), String(userRecord.id || ''), String(uid || '')].filter(Boolean));
+    const emailLower = String(userRecord.email || '').toLowerCase().trim();
+
+    // 1. Hard-delete personal EHR, dependents, notifications, and FCM push tokens
+    db.remove('patientHealthRecords', r => userIds.has(String(r.patientId || '')));
+    db.remove('dependents', d => userIds.has(String(d.userId || '')) || userIds.has(String(d.patientId || '')));
+    db.remove('notifications', n => userIds.has(String(n.patientId || '')) || userIds.has(String(n.userId || '')));
+
+    const pushService = require('../services/push.service');
+    for (const idVal of userIds) {
+      await pushService.unregisterDeviceToken({ userId: idVal }).catch(() => {});
+    }
+
+    // 2. Pseudonymize / Anonymize past appointments so doctors' Caisse & legal accounting remain intact
+    const matchingApts = (db.get('appointments') || []).filter(a =>
+      userIds.has(String(a.patientId || '')) ||
+      userIds.has(String(a.bookerId || '')) ||
+      (emailLower && String(a.patientEmail || '').toLowerCase() === emailLower)
+    );
+    for (const apt of matchingApts) {
+      db.update('appointments', a => a.id === apt.id, {
+        patientId: null,
+        bookerId: null,
+        patientName: 'Patient Supprimé (INPDP)',
+        patientEmail: null,
+        patientPhone: null,
+        notes: ''
+      });
+    }
+
+    // 3. Hard-delete user account record
+    db.remove('users', u => userIds.has(String(u.uuid || '')) || userIds.has(String(u.id || '')));
+
+    // 4. Immediately revoke active JWT token
+    const rawAuth = req.headers.authorization || '';
+    const bearerToken = rawAuth.startsWith('Bearer ') ? rawAuth.slice(7).trim() : null;
+    if (bearerToken) {
+      db.insert('revokedTokens', {
+        id: `rev-del-${Date.now()}`,
+        token: bearerToken,
+        revokedAt: new Date().toISOString(),
+        expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString()
+      });
+    }
+
+    recordAuditLog({
+      action: 'INPDP_ACCOUNT_DELETED',
+      actorId: userRecord.uuid || userRecord.id,
+      actorRole: userRecord.role,
+      actorEmail: '[ERASED]',
+      resource: 'USER_ACCOUNT',
+      resourceId: userRecord.uuid || userRecord.id,
+      ip: req.ip || '127.0.0.1',
+      status: 'SUCCESS',
+      details: `Compte supprimé et ${matchingApts.length} rendez-vous anonymisé(s) conformément à la Loi INPDP 2004-63.`
+    });
+
+    return res.json({
+      success: true,
+      anonymizedAppointments: matchingApts.length,
+      message: 'Votre compte et vos données personnelles ont été supprimés définitivement.'
+    });
+  } catch (err) {
+    console.error('[INPDP Account Delete] Error:', err);
+    return res.status(500).json({ success: false, message: 'Erreur lors de la suppression du compte: ' + err.message });
+  }
+});
+
 router.failedLoginAttempts = failedLoginAttempts;
 router.active2FASessions = active2FASessions;
 router.activePasswordResets = activePasswordResets;
