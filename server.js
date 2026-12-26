@@ -305,6 +305,52 @@ app.get('/api/revenue', verifyToken, requireRole('ADMIN', 'SUPER_ADMIN'), (req, 
   });
 });
 
+// Global Production 500 Error Masker — never expose raw JS/SQL messages or file paths to end users
+app.use('/api', (req, res, next) => {
+  if (process.env.NODE_ENV !== 'production') return next();
+  const origJson = res.json.bind(res);
+  res.json = (body) => {
+    if (res.statusCode >= 500 && body && typeof body === 'object') {
+      const errorRef = `ERR-${Date.now().toString(36).toUpperCase().slice(-6)}`;
+      console.error(`[API 500 Masked][${errorRef}] ${req.method} ${req.originalUrl}:`, body.message || body.error || '');
+      return origJson({
+        success: false,
+        error: 'INTERNAL_SERVER_ERROR',
+        errorRef,
+        message: 'Une erreur interne temporaire est survenue. Veuillez réessayer.'
+      });
+    }
+    return origJson(body);
+  };
+  next();
+});
+
+// Silent Client UI Crash Reporter — records frontend ErrorBoundary crashes privately in audit_logs
+app.post('/api/client-errors', expensiveApiLimiter, (req, res) => {
+  try {
+    const b = req.body || {};
+    const errorRef = String(b.errorRef || `ERR-${Date.now().toString(36).toUpperCase().slice(-6)}`).slice(0, 32);
+    const msg = String(b.message || 'Unknown UI crash').slice(0, 400);
+    const stack = String(b.componentStack || b.stack || '').slice(0, 1200);
+    const pageUrl = String(b.url || '').slice(0, 240);
+    const { recordAuditLog } = require('./src/middleware/security.middleware');
+    recordAuditLog({
+      action: 'CLIENT_UI_CRASH',
+      actorId: 'frontend-client',
+      actorRole: 'USER',
+      actorEmail: '',
+      resource: 'FRONTEND_UI',
+      resourceId: errorRef,
+      ip: req.ip || '127.0.0.1',
+      status: 'ERROR',
+      details: `[${errorRef}] ${pageUrl} | ${msg}${stack ? ` | ${stack.replace(/\s+/g, ' ').slice(0, 350)}` : ''}`
+    });
+    return res.status(202).json({ success: true, errorRef });
+  } catch {
+    return res.status(202).json({ success: true });
+  }
+});
+
 // Mount Routes with specialized rate limiters
 app.use('/api/auth', authLimiter, authRoutes);
 app.use('/api/doctors', doctorsRoutes);
