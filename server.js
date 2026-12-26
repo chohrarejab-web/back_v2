@@ -179,7 +179,7 @@ app.use('/api', apiGeneralLimiter);
 
 // 8. Server-Side Route Guard & Clean URL Aliases for Admin Console
 const jwt = require('jsonwebtoken');
-const { isTokenRevoked, JWT_SECRET, verifyToken } = require('./src/middleware/auth');
+const { isTokenRevoked, JWT_SECRET, verifyToken, requireRole } = require('./src/middleware/auth');
 const { persistDataUri, persistDataUriAsync, resolveUploadPath } = require('./src/utils/fileStorage');
 
 function parseCookies(req) {
@@ -289,8 +289,8 @@ app.get('/api/app-config', (req, res) => {
   });
 });
 
-// Revenue Endpoint (Compatibility with test suite)
-app.get('/api/revenue', (req, res) => {
+// Revenue Endpoint (Strictly Admin-only)
+app.get('/api/revenue', verifyToken, requireRole('ADMIN', 'SUPER_ADMIN'), (req, res) => {
   res.json({
     success: true,
     data: {

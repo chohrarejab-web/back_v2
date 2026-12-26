@@ -96,7 +96,7 @@ router.post(
       patientId = 'usr-4410',
       patientName = 'Fatma Ben Abdallah',
       patientAge = '',
-      doctorId = 'doc-1',
+      doctorId: requestedDoctorId = 'doc-1',
       doctorName = 'Dr. Selim Ben Ali',
       specialty = 'Cardiologie & Médecine Générale',
       orderNumber = '14092',
@@ -107,6 +107,13 @@ router.post(
       date = new Date().toISOString().split('T')[0],
       drugs = []
     } = req.body;
+
+    // Enforce doctor ownership: non-admin doctors can only issue prescriptions under their own doctorId
+    const callerRole = String(req.user?.role || '').toUpperCase();
+    const isAdminCaller = callerRole === 'ADMIN' || callerRole === 'SUPER_ADMIN';
+    const doctorId = isAdminCaller
+      ? requestedDoctorId
+      : (req.user?.doctorId || requestedDoctorId);
 
     if (!drugs.length) {
       return res.status(400).json({ success: false, message: 'La prescription doit contenir au moins un médicament.' });

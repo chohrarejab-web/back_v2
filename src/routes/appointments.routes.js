@@ -642,9 +642,12 @@ router.post('/', optionalToken, async (req, res) => {
         status: 'BOOKED'
       });
       io.emit('queue:updated', { doctorId: newAppointment.doctorId, delayMinutes: db.get('delayMinutes') });
-      io.emit('appointment:new', newAppointment);
       if (newAppointment.doctorId) {
         io.to(`doctor:${newAppointment.doctorId}`).to(`cabinet:${newAppointment.doctorId}`).to('admin').emit('appointment:new', newAppointment);
+      }
+      const newAptPid = newAppointment.patientId || newAppointment.bookerId;
+      if (newAptPid) {
+        io.to(`patient:${newAptPid}`).emit('appointment:new', newAppointment);
       }
     }
 
@@ -1205,7 +1208,13 @@ router.patch('/:id/status', verifyToken, (req, res) => {
           status: 'FREED'
         });
       }
-      io.emit('appointment:updated', { id: apt.id, updates });
+      if (apt.doctorId) {
+        io.to(`doctor:${apt.doctorId}`).to(`cabinet:${apt.doctorId}`).to('admin').emit('appointment:updated', { id: apt.id, updates });
+      }
+      const updPid = apt.patientId || apt.bookerId;
+      if (updPid) {
+        io.to(`patient:${updPid}`).emit('appointment:updated', { id: apt.id, updates });
+      }
       io.emit('queue:updated', { doctorId: apt.doctorId, delayMinutes: db.get('delayMinutes') });
     }
 
@@ -1390,8 +1399,15 @@ router.patch('/:id', verifyToken, (req, res) => {
           status: 'FREED'
         });
       }
-      io.emit('appointment:updated', { id: targetId, updates });
-      io.emit('queue:updated', { doctorId: apt?.doctorId || doctorId || null, delayMinutes: db.get('delayMinutes') });
+      const targetDoc = apt?.doctorId || doctorId || null;
+      if (targetDoc) {
+        io.to(`doctor:${targetDoc}`).to(`cabinet:${targetDoc}`).to('admin').emit('appointment:updated', { id: targetId, updates });
+      }
+      const statusPid = apt?.patientId || apt?.bookerId;
+      if (statusPid) {
+        io.to(`patient:${statusPid}`).emit('appointment:updated', { id: targetId, updates });
+      }
+      io.emit('queue:updated', { doctorId: targetDoc, delayMinutes: db.get('delayMinutes') });
     }
 
     return res.json({
@@ -1537,15 +1553,6 @@ router.all(['/:id', '/:id/cancel'], verifyToken, (req, res, next) => {
   const io = req.app.get('io');
   if (io) {
     io.emit('queue:updated', { doctorId: apt.doctorId || 'doc-1', delayMinutes: db.get('delayMinutes') });
-    io.emit('appointment:cancelled', {
-      id: req.params.id,
-      doctorId: apt.doctorId || 'doc-1',
-      doctorName: apt.doctorName,
-      date: apt.date,
-      dateIso: apt.dateIso,
-      time: apt.time,
-      patientName: apt.patientName
-    });
     io.emit('slot:unblocked', {
       id: req.params.id,
       doctorId: apt.doctorId || 'doc-1',
@@ -1553,6 +1560,15 @@ router.all(['/:id', '/:id/cancel'], verifyToken, (req, res, next) => {
       dateIso: apt.dateIso,
       time: apt.time
     });
+    const cancelPayload = {
+      id: req.params.id,
+      doctorId: apt.doctorId || 'doc-1',
+      doctorName: apt.doctorName,
+      date: apt.date,
+      dateIso: apt.dateIso,
+      time: apt.time,
+      patientName: apt.patientName
+    };
     if (apt.doctorId) {
       emitSlotUpdate(io, {
         doctorId: apt.doctorId,
@@ -1560,26 +1576,19 @@ router.all(['/:id', '/:id/cancel'], verifyToken, (req, res, next) => {
         time: apt.time,
         status: 'FREED'
       });
-      io.to(`doctor:${apt.doctorId}`).to(`cabinet:${apt.doctorId}`).to('admin').emit('appointment:cancelled', {
-        id: req.params.id,
-        doctorId: apt.doctorId,
-        doctorName: apt.doctorName,
-        patientName: apt.patientName,
-        time: apt.time
-      });
+      io.to(`doctor:${apt.doctorId}`).to(`cabinet:${apt.doctorId}`).to('admin').emit('appointment:cancelled', cancelPayload);
       io.to(`doctor:${apt.doctorId}`).to(`cabinet:${apt.doctorId}`).to('admin').emit('appointment:updated', {
         id: req.params.id,
         doctorId: apt.doctorId,
         updates: { status: 'CANCELLED' }
       });
-    } else {
-      io.emit('appointment:cancelled', {
+    }
+    const cancelPid = apt.patientId || apt.bookerId;
+    if (cancelPid) {
+      io.to(`patient:${cancelPid}`).emit('appointment:cancelled', cancelPayload);
+      io.to(`patient:${cancelPid}`).emit('appointment:updated', {
         id: req.params.id,
-        patientName: apt.patientName,
-        time: apt.time
-      });
-      io.emit('appointment:updated', {
-        id: req.params.id,
+        doctorId: apt.doctorId,
         updates: { status: 'CANCELLED' }
       });
     }

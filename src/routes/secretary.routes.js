@@ -236,9 +236,8 @@ router.post(
       }
 
       const io = req.app.get('io');
-      if (io) {
-        io.to(`doctor:${item.doctorId}`).emit('checkout:created', item);
-        io.emit('checkout:created', item);
+      if (io && item.doctorId) {
+        io.to(`doctor:${item.doctorId}`).to(`cabinet:${item.doctorId}`).emit('checkout:created', item);
       }
 
       res.status(201).json({
@@ -426,11 +425,10 @@ router.patch(
       item.paymentHistory = installmentRow ? [installmentRow] : [];
 
       const io = req.app.get('io');
-      if (io) {
-        io.to(`doctor:${item.doctorId}`).emit('checkout:paid', item);
-        io.emit('checkout:paid', item);
+      if (io && item.doctorId) {
+        io.to(`doctor:${item.doctorId}`).to(`cabinet:${item.doctorId}`).emit('checkout:paid', item);
         if (item.appointmentId) {
-          io.to(`doctor:${item.doctorId}`).emit('appointment:updated', {
+          io.to(`doctor:${item.doctorId}`).to(`cabinet:${item.doctorId}`).emit('appointment:updated', {
             id: item.appointmentId,
             updates: {
               paymentStatus: item.paymentStatus,
@@ -484,10 +482,9 @@ router.delete(
       }
 
       const io = req.app.get('io');
-      if (io) {
+      if (io && targetDocId) {
         const payload = { id, doctorId: targetDocId };
-        if (targetDocId) io.to(`doctor:${targetDocId}`).emit('checkout:cancelled', payload);
-        io.emit('checkout:cancelled', payload);
+        io.to(`doctor:${targetDocId}`).to(`cabinet:${targetDocId}`).emit('checkout:cancelled', payload);
       }
 
       res.json({ success: true, message: 'Demande d\'encaissement retirée.' });
@@ -1020,9 +1017,8 @@ router.patch(
           updatedAt: new Date().toISOString()
         };
         if (payload.doctorId) {
-          io.to(`doctor:${payload.doctorId}`).emit('secretary:updated', payload);
+          io.to(`doctor:${payload.doctorId}`).to(`cabinet:${payload.doctorId}`).emit('secretary:updated', payload);
         }
-        io.emit('secretary:updated', payload);
       }
 
       res.json({
@@ -1070,9 +1066,8 @@ router.delete(
           deletedAt: new Date().toISOString()
         };
         if (targetDoctorId) {
-          io.to(`doctor:${targetDoctorId}`).emit('secretary:deleted', payload);
+          io.to(`doctor:${targetDoctorId}`).to(`cabinet:${targetDoctorId}`).emit('secretary:deleted', payload);
         }
-        io.emit('secretary:deleted', payload);
       }
 
       res.json({
